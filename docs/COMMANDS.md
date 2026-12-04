@@ -20,6 +20,7 @@ To start, see [GETTING_STARTED.md](GETTING_STARTED.md).
 - [BLOB.INFO](#blobinfo)
 - [RDMA overview](#rdma-overview)
 - [BLOB.RDMA_HELLO](#blobrdma_hello)
+- [BLOB.RDMA_REGISTER](#blobrdma_register)
 - [BLOB.RDMA_SET](#blobrdma_set)
 - [BLOB.RDMA_GET](#blobrdma_get)
 - [Try RDMA without RDMA hardware](#try-rdma-without-rdma-hardware)
@@ -191,10 +192,22 @@ The total region length must be equal to or larger than the object length.
 |---|---|---|
 | `EfaDirect` (default) | [EFA](https://aws.amazon.com/hpc/efa/) hardware RDMA. Use this in production. | 32 bytes |
 | `Emulated` | libfabric over TCP sockets. | A socket address: 16 bytes (IPv4) or 28 bytes (IPv6) |
+| `Ucx` | InfiniBand and RoCE hardware RDMA through [UCX](https://openucx.org/). Needs a module built with `--features ucx`. | A UCP worker address, 16 to 4096 bytes |
 
 `Emulated` is only for developing and testing RDMA client code on a host without RDMA hardware.
 It is not faster than `BLOB.TCP_SET` and `BLOB.TCP_GET`.
 On hosts without RDMA hardware, use the TCP commands.
+
+**The `Ucx` provider.** With `Ucx` the server moves the bytes with UCX instead of libfabric, and the client is a UCX program. Three things differ from the libfabric providers:
+
+- The client sends its UCP worker address (`ucp_worker_get_address`) with `BLOB.RDMA_HELLO`. The reply is one server worker address. The client does not have to use it.
+- A UCX remote key is a packed buffer, not a number. The client sends each one (`ucp_rkey_pack`) one time with [`BLOB.RDMA_REGISTER`](#blobrdma_register) and uses the returned id as the `rkey` of its triples.
+- `addr` is always a virtual address.
+
+When UCX runs over TCP or shared memory, it emulates remote memory access in software, and the client must call `ucp_worker_progress` while it waits for a reply.
+The server has no transfer timeout with `Ucx`: a transfer to a client that is gone fails when UCX detects the dead peer.
+
+`BLOB.RDMA_HELLO` and `BLOB.RDMA_REGISTER` hand client bytes to the UCX library, which does not validate them fully. The server refuses addresses with an unknown format version, but bytes that are not a real packed remote key can crash the server inside UCX (seen with UCX 1.16). Treat these two commands as trusted: with the `Ucx` provider, grant the `@largeobj` category only to clients you trust.
 
 If the server cannot post a transfer for 1 second (for example, because the client endpoint is gone), the command fails with `ERR RDMA read failed` or `ERR RDMA write failed`.
 There is no other server-side timeout for a transfer.
@@ -240,6 +253,26 @@ The command takes exactly one argument.
 127.0.0.1:6379> BLOB.RDMA_HELLO 02009aa57f0000010000000000000000
 (error) ERR RDMA session already established
 ```
+
+## BLOB.RDMA_REGISTER
+
+```
+BLOB.RDMA_REGISTER packed-rkey-hex
+BLOB.RDMA_UNREGISTER id
+```
+
+Only for the `Ucx` provider. `BLOB.RDMA_REGISTER` gives the server the packed remote key of one registered client region (`ucp_rkey_pack`), as hex, and returns an integer id for it.
+Use the id as the `rkey` of that region's triples in `BLOB.RDMA_SET` and `BLOB.RDMA_GET`.
+A connection can hold a maximum of 256 ids. They are released when the connection closes.
+
+`BLOB.RDMA_UNREGISTER` releases one id. It returns `1`, or `0` if the id is unknown or a transfer on this connection is in flight.
+
+| Error | Cause |
+|---|---|
+| `ERR BLOB.RDMA_REGISTER needs the ucx fabric provider` | The server uses a libfabric provider. |
+| `ERR no RDMA session (call BLOB.RDMA_HELLO first)` | The connection has no session. |
+| `ERR invalid packed rkey hex` | The argument is not hex. |
+| `ERR rkey register failed` | UCX refused the key, the key is empty or longer than 4096 bytes, or the connection already holds 256 ids. |
 
 ## BLOB.RDMA_SET
 
@@ -420,7 +453,7 @@ The full list, with ranges and validation, is in [`src/configs.rs`](../src/confi
 | `largeobj.worker-threads` | `8` | No | Worker threads for asynchronous I/O. |
 | `largeobj.scaling-shrink-watermark` | `90` | Yes | Percent of `maxmemory` above which the DRAM pool does not grow. In `Tiered` mode, the pool also releases segments above it. |
 | `largeobj.promote-min-hits` | `1` | Yes | `Tiered`: number of disk reads of an object; the read that reaches this number promotes it. `1` promotes on the first read. |
-| `largeobj.fabric-provider` | `EfaDirect` | No | `EfaDirect` or `Emulated`. See [RDMA overview](#rdma-overview). |
+| `largeobj.fabric-provider` | `EfaDirect` | No | `EfaDirect`, `Emulated` or `Ucx`. See [RDMA overview](#rdma-overview). |
 | `largeobj.fabric-interfaces` | `""` | No | Comma-separated fabric domains (network devices as libfabric names them, for example `lo`). Empty uses all domains that the provider finds. |
 | `largeobj.fabric-crc-pool-threads` | `2` | No | Threads that calculate checksums for `BLOB.RDMA_SET`. |
 | `largeobj.max-rdma-registered-bytes` | 380GB | Yes | Maximum bytes of segments registered with the fabric. When a fabric is up, the DRAM pool does not grow past it, as with `maxmemory`. `0` is unlimited. |

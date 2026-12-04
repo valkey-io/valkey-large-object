@@ -3,16 +3,43 @@
 //! `BLOB.RDMA_HELLO` inserts the client's address on all of them. On disconnect the client's entry on
 //! each is released.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, RwLock};
+use std::task::{Context, Poll};
 
-use dma_libfabric::asynchronous::{FabricService, Transfer};
-use dma_libfabric::{discover_domains, Configuration, MemoryRegion, Pool, TransferRequest};
+use dma_libfabric::asynchronous::FabricService;
+use dma_libfabric::{
+    discover_domains, Configuration, MemoryRegion, Outcome, Pool, TransferRequest,
+};
 use dma_libfabric_protocol::DmaError;
 use rand::RngExt;
 
+use crate::transport::config::FabricProvider;
 use crate::transport::operand::PoolOperand;
+use crate::transport::ucx;
+
+/// A submitted transfer on either backend. Resolves to the outcome and the operand submitted.
+pub enum Transfer {
+    Libfabric(dma_libfabric::asynchronous::Transfer<PoolOperand>),
+    Ucx(Pin<Box<dyn Future<Output = (Outcome, PoolOperand)> + Send>>),
+}
+
+impl Future for Transfer {
+    type Output = (Outcome, PoolOperand);
+
+    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+        // Both variants are `Unpin`, so the enum is too.
+        match self.get_mut() {
+            Transfer::Libfabric(transfer) => Pin::new(transfer).poll(context),
+            Transfer::Ucx(transfer) => transfer.as_mut().poll(context),
+        }
+    }
+}
 
 pub struct Fabric {
+    /// The UCX service when `fabric-provider` is `ucx`; `services` is then empty.
+    ucx: Option<ucx::Service>,
     services: Vec<FabricService<PoolOperand>>,
     /// EFA registrations keyed by segment base (one `MemoryRegion` per service), retained for the
     /// segment's lifetime. `release_segment` drops them before the memory is freed. `Mutex` because
@@ -26,7 +53,7 @@ impl std::fmt::Debug for Fabric {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("Fabric")
-            .field("services", &self.services.len())
+            .field("services", &self.service_count())
             .finish()
     }
 }
@@ -34,6 +61,24 @@ impl std::fmt::Debug for Fabric {
 impl Fabric {
     /// Open one service per domain: the configured allowlist, or every domain the provider
     /// exposes. Blocks until each endpoint is up, and one failing fails the lot.
+    /// Open the fabric for the configured `fabric-provider`.
+    pub fn open() -> Result<Self, String> {
+        if crate::fabric_provider() == FabricProvider::Ucx {
+            return Self::start_ucx();
+        }
+        Self::start(&crate::transport::config::configuration())
+    }
+
+    fn start_ucx() -> Result<Self, String> {
+        let pool = Arc::new(Pool::new(1).map_err(|error| format!("crc pool: {error}"))?);
+        Ok(Self {
+            ucx: Some(ucx::Service::start()?),
+            services: Vec::new(),
+            regions: Mutex::new(std::collections::HashMap::new()),
+            _pool: pool,
+        })
+    }
+
     pub fn start(configuration: &Configuration) -> Result<Self, String> {
         let domains = if configuration.interfaces.is_empty() {
             discover_domains(configuration).map_err(|error| error.to_string())?
@@ -56,6 +101,7 @@ impl Fabric {
             services.push(service);
         }
         Ok(Self {
+            ucx: None,
             services,
             regions: Mutex::new(std::collections::HashMap::new()),
             _pool: pool,
@@ -63,14 +109,19 @@ impl Fabric {
     }
 
     pub fn service_count(&self) -> usize {
-        self.services.len()
+        self.services.len() + usize::from(self.ucx.is_some())
+    }
+
+    /// The UCX service, when that is the provider.
+    pub fn ucx(&self) -> Option<&ucx::Service> {
+        self.ucx.as_ref()
     }
 
     /// Submit on the best of two services picked at random, by transfers outstanding.
-    pub fn transfer(
-        &self,
-        request: TransferRequest<PoolOperand>,
-    ) -> Result<Transfer<PoolOperand>, DmaError> {
+    pub fn transfer(&self, request: TransferRequest<PoolOperand>) -> Result<Transfer, DmaError> {
+        if let Some(ucx) = &self.ucx {
+            return ucx.transfer(request).map(Transfer::Ucx);
+        }
         let mut rng = rand::rng();
         let first = &self.services[rng.random_range(0..self.services.len())];
         let second = &self.services[rng.random_range(0..self.services.len())];
@@ -81,6 +132,7 @@ impl Fabric {
         };
         service
             .transfer(request)
+            .map(Transfer::Libfabric)
             .map_err(|_request| DmaError::Fabric("fabric worker is gone".into()))
     }
 
@@ -90,6 +142,9 @@ impl Fabric {
     /// by base for `release_segment`. On mid-loop failure the regions taken in THIS call drop and
     /// the error propagates, so a segment is never left registered on only some services.
     pub fn register_segment(&self, segment: &'static [u8]) -> Result<(), String> {
+        if let Some(ucx) = &self.ucx {
+            return ucx.register_segment(segment);
+        }
         let base = segment.as_ptr() as usize;
         let mut new_regions = Vec::with_capacity(self.services.len());
         for (service_index, service) in self.services.iter().enumerate() {
@@ -111,6 +166,9 @@ impl Fabric {
     /// (invalidate the cache entry, then `fi_close`), so no registration outlives its pages. No-op
     /// if the base was never registered (fabric down at expand, or already released).
     pub fn release_segment(&self, base: usize) {
+        if let Some(ucx) = &self.ucx {
+            return ucx.release_segment(base);
+        }
         let regions = self
             .regions
             .lock()
@@ -123,6 +181,9 @@ impl Fabric {
 
     /// Whether the segment at `base` is currently EFA-registered.
     pub fn is_registered(&self, base: usize) -> bool {
+        if let Some(ucx) = &self.ucx {
+            return ucx.is_registered(base);
+        }
         self.regions
             .lock()
             .expect("Fabric.regions lock unavailable")
@@ -132,6 +193,9 @@ impl Fabric {
     /// Insert the client's address into every service's address vector at BLOB.RDMA_HELLO, so its
     /// transfers post against a known peer and an unusable address fails the hello instead.
     pub fn add_peer(&self, client_id: u64, address: &[u8]) -> Result<(), String> {
+        if let Some(ucx) = &self.ucx {
+            return ucx.add_peer(client_id, address);
+        }
         for (index, service) in self.services.iter().enumerate() {
             service
                 .add_peer(client_id, address)
@@ -142,11 +206,17 @@ impl Fabric {
 
     /// One fabric address per service, in service order; what `BLOB.RDMA_HELLO` returns.
     pub fn local_addresses(&self) -> impl Iterator<Item = &[u8]> {
-        self.services.iter().map(FabricService::local_address)
+        self.ucx
+            .iter()
+            .map(ucx::Service::local_address)
+            .chain(self.services.iter().map(FabricService::local_address))
     }
 
     /// Release the client's address-vector entry on every service once its transfers drain.
     pub fn remove_peer(&self, client_id: u64) {
+        if let Some(ucx) = &self.ucx {
+            return ucx.remove_peer(client_id);
+        }
         for service in &self.services {
             service.remove_peer(client_id);
         }
