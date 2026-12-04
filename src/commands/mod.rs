@@ -164,7 +164,20 @@ pub fn lo_rdma_hello(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
         FabricProvider::Emulated if !is_valid_sockaddr(&rdma_address) => {
             return Err(ValkeyError::Str(errors::ERR_RDMA_ADDR_FORMAT));
         }
-        FabricProvider::EfaDirect | FabricProvider::Emulated => {}
+        // A UCP worker address is opaque and variable-length; UCX parses it at ep create.
+        FabricProvider::Ucx if rdma_address.is_empty() => {
+            return Err(ValkeyError::Str(errors::ERR_RDMA_ADDR_EMPTY));
+        }
+        FabricProvider::Ucx if transport::ucx::MAX_BLOB_LEN < rdma_address.len() => {
+            return Err(ValkeyError::Str(errors::ERR_RDMA_ADDR_TOO_LONG));
+        }
+        // UCX asserts, rather than returning an error, on an address whose header names a format
+        // version it doesn't know. Refuse those here so stray bytes can't abort the server. This
+        // is a sanity check, not a security boundary: see the trust note in docs/COMMANDS.md.
+        FabricProvider::Ucx if !transport::ucx::plausible_worker_address(&rdma_address) => {
+            return Err(ValkeyError::Str(errors::ERR_RDMA_ADDR_UCX_FORMAT));
+        }
+        FabricProvider::EfaDirect | FabricProvider::Emulated | FabricProvider::Ucx => {}
     }
 
     let client_id = ctx.get_client_id();
@@ -184,6 +197,59 @@ pub fn lo_rdma_hello(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
         .map(|address| ValkeyValue::BulkString(encode_hex(address)))
         .collect();
     Ok(ValkeyValue::Array(reply))
+}
+
+// ─── BLOB.RDMA_REGISTER / BLOB.RDMA_UNREGISTER ─────────────────────────────────
+//
+// UCX only. A UCX remote key is a packed buffer rather than a u64, so the client registers it
+// once per memory region and uses the returned integer id as the `rkey` of its address triples.
+//
+// BLOB.RDMA_REGISTER <packed-rkey-hex> — returns the id.
+// BLOB.RDMA_UNREGISTER <id> — returns 1 if the id was released, 0 if unknown or still in use.
+
+pub fn lo_rdma_register(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
+    check_module_enabled(ctx)?;
+    if args.len() != 2 {
+        return Err(ValkeyError::WrongArity);
+    }
+    let Some(fabric) = transport::fabric() else {
+        return Err(ValkeyError::Str(errors::ERR_RDMA_UNAVAILABLE));
+    };
+    let Some(ucx) = fabric.ucx() else {
+        return Err(ValkeyError::Str(errors::ERR_RDMA_REGISTER_UNSUPPORTED));
+    };
+    let client_id = ctx.get_client_id();
+    if session::lookup(client_id).is_none() {
+        return Err(ValkeyError::Str(errors::ERR_NO_RDMA_SESSION));
+    }
+    let packed = decode_hex(args[1].as_slice())
+        .map_err(|_| ValkeyError::Str(errors::ERR_INVALID_RKEY_HEX))?;
+    let id = ucx.register_rkey(client_id, &packed).map_err(|error| {
+        ctx.log_debug(&format!(
+            "rkey register failed for client {client_id}: {error}"
+        ));
+        ValkeyError::Str(errors::ERR_RKEY_REGISTER)
+    })?;
+    Ok(ValkeyValue::Integer(id as i64))
+}
+
+pub fn lo_rdma_unregister(ctx: &Context, args: Vec<ValkeyString>) -> ValkeyResult {
+    check_module_enabled(ctx)?;
+    if args.len() != 2 {
+        return Err(ValkeyError::WrongArity);
+    }
+    let Some(fabric) = transport::fabric() else {
+        return Err(ValkeyError::Str(errors::ERR_RDMA_UNAVAILABLE));
+    };
+    let Some(ucx) = fabric.ucx() else {
+        return Err(ValkeyError::Str(errors::ERR_RDMA_REGISTER_UNSUPPORTED));
+    };
+    let id: u64 = args[1]
+        .to_string_lossy()
+        .parse()
+        .map_err(|_| ValkeyError::Str(errors::ERR_INVALID_RKEY))?;
+    let released = ucx.unregister_rkey(ctx.get_client_id(), id);
+    Ok(ValkeyValue::Integer(i64::from(released)))
 }
 
 // ─── BLOB.TCP_GET ──────────────────────────────────────────────────────────────

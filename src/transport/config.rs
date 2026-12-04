@@ -15,6 +15,8 @@ enum_configuration! {
         Emulated = 0,
         /// Use EFA hardware, the libfabric efa provider via efa-direct path.
         EfaDirect = 1,
+        /// Use InfiniBand or RoCE through UCX. Needs a build with the `ucx` feature.
+        Ucx = 2,
     }
 }
 
@@ -23,6 +25,7 @@ impl From<FabricProvider> for Provider {
         match provider {
             FabricProvider::Emulated => Provider::Tcp,
             FabricProvider::EfaDirect => Provider::EfaDirect,
+            FabricProvider::Ucx => unreachable!("the ucx provider does not use libfabric"),
         }
     }
 }

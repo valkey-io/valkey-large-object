@@ -39,6 +39,7 @@ class TestLargeObjACLCategory(ValkeyLargeObjTestCaseBase):
         all_largeobj_commands = {
             b'BLOB.TCP_GET', b'BLOB.TCP_SET',
             b'BLOB.RDMA_HELLO', b'BLOB.RDMA_GET', b'BLOB.RDMA_SET',
+            b'BLOB.RDMA_REGISTER', b'BLOB.RDMA_UNREGISTER',
             b'BLOB.INFO',
         }
         client = self.server.get_new_client()
@@ -80,6 +81,8 @@ class TestLargeObjACLCategory(ValkeyLargeObjTestCaseBase):
             ('BLOB.TCP_GET', [b'readonly', b'module', b'fast'], [b'@read', b'@fast', b'@largeobj']),
             ('BLOB.TCP_SET', [b'write', b'denyoom', b'module', b'fast'], [b'@write', b'@fast', b'@largeobj']),
             ('BLOB.RDMA_HELLO', [b'module', b'fast'], [b'@connection', b'@largeobj', b'@fast']),
+            ('BLOB.RDMA_REGISTER', [b'module', b'fast'], [b'@connection', b'@largeobj', b'@fast']),
+            ('BLOB.RDMA_UNREGISTER', [b'module', b'fast'], [b'@connection', b'@largeobj', b'@fast']),
             ('BLOB.RDMA_GET', [b'readonly', b'module', b'fast'], [b'@read', b'@fast', b'@largeobj']),
             ('BLOB.RDMA_SET', [b'write', b'denyoom', b'module', b'fast'], [b'@write', b'@fast', b'@largeobj']),
             ('BLOB.INFO', [b'readonly', b'module', b'fast'], [b'@read', b'@fast', b'@largeobj']),
