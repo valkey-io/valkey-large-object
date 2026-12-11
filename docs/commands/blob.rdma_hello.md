@@ -18,7 +18,7 @@ A connection can have only one session: a second `BLOB.RDMA_HELLO` on the same c
 To use a new client endpoint, open a new connection.
 
 If the RDMA fabric did not start on the server, the command returns an error.
-In that case, only the TCP commands, [`BLOB.TCP_SET`](blob.tcp_set.md) and [`BLOB.TCP_GET`](blob.tcp_get.md), are available.
+In that case, only [`BLOB.TCP_SET`](blob.tcp_set.md), [`BLOB.TCP_GET`](blob.tcp_get.md), and [`BLOB.INFO`](blob.info.md) are available.
 
 For the full RDMA flow and the fabric configuration, see [Valkey Large Object - RDMA Transfers](../topics/large-object-rdma.md).
 

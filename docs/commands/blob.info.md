@@ -18,8 +18,9 @@ In the `Tiered` operating mode, `TIER` is `dram` only when a cached copy of the 
 Otherwise, `TIER` is `disk`.
 For more information about the operating modes, see [Valkey Large Object - Overview](../topics/large-object.md).
 
-If `key` does not exist, the command returns nil.
+If `key` does not exist, or the module did not finish deleting it after an eviction or an RDB load, the command returns nil.
 If `key` holds a value of a different type, the command returns a `WRONGTYPE` error.
+The server looks up the key before it checks the field, so a missing key returns nil even when the field is not valid.
 
 Clients can compare `LEN` and `CRC` with the values that [`BLOB.RDMA_GET`](blob.rdma_get.md) returns, or with a checksum that they calculate after [`BLOB.TCP_GET`](blob.tcp_get.md).
 
@@ -30,9 +31,9 @@ One of the following:
 * Array: when no field is given, a flat array of field names and values: `len` and the object length as an integer, `crc` and the CRC32C checksum as an integer, and `tier` and the storage tier (`dram` or `disk`).
 * Integer: the object length in bytes when `LEN` is given, or the CRC32C checksum when `CRC` is given.
 * `dram` or `disk`: the storage tier when `TIER` is given.
-* Null: if the key does not exist.
+* Null: if the key does not exist, or the module did not finish deleting it after an eviction or an RDB load.
 
-An error occurs if the field is not valid, if `largeobj.enabled` is `no`, or if the key holds a value of a different type.
+An error occurs if `largeobj.enabled` is `no`, if the key holds a value of a different type, or if the key holds a large object and the field is not valid.
 
 ## Examples
 

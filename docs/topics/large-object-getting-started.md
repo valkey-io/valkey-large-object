@@ -79,7 +79,8 @@ valkey-server --port 6379 \
 ```
 
 In `Dram` mode, `maxmemory` is the DRAM limit, and `largeobj.max-rdma-registered-bytes` and the maximum number of segments also limit the DRAM pool.
-With `allkeys-lru`, a write evicts the least recently used large objects when the module is full, and does not fail with `OOM`.
+With `allkeys-lru`, a write evicts the least recently used large objects when the module is full.
+The write can still fail with `OOM` when eviction cannot free enough space, for example when other clients are reading every object.
 See [Memory and eviction](large-object-configuration.md#memory-and-eviction).
 
 ### Tiered mode

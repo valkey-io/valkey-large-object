@@ -38,7 +38,7 @@ To send the payload with RDMA instead of inline in the command, use [`BLOB.RDMA_
 
 ## Reply
 
-`OK` after the server stores the object.
+`OK` after the server stores the object, or discards it for a newer write to the same key.
 
 An error occurs if the value is empty or larger than `largeobj.max-object-size`, if there is not sufficient memory or disk space, if a disk write fails, if the command runs in a transaction or a script, or if the key holds a value of a different type. See [Errors at run time](../topics/large-object-getting-started.md#errors-at-run-time) for all errors.
 

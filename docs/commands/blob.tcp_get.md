@@ -1,7 +1,7 @@
 Returns the payload of the large object stored at `key`.
 The server sends the payload inline in the reply, over the normal Valkey connection.
 
-If `key` does not exist, the command returns nil.
+If `key` does not exist, or the module did not finish deleting it after an eviction or an RDB load, the command returns nil.
 If `key` holds a value of a different type, the command returns a `WRONGTYPE` error.
 
 The reply does not include the checksum.
@@ -25,7 +25,7 @@ To write the payload directly into client memory with RDMA, use [`BLOB.RDMA_GET`
 One of the following:
 
 * String: the payload of the object.
-* Null: if the key does not exist.
+* Null: if the key does not exist, or the module did not finish deleting it after an eviction or an RDB load.
 
 An error occurs if a disk read fails, if `Tiered` mode has no free disk staging buffers, if the command runs in a transaction or a script, or if the key holds a value of a different type. See [Errors at run time](../topics/large-object-getting-started.md#errors-at-run-time) for all errors.
 

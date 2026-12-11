@@ -25,7 +25,7 @@ The server replies only after all the RDMA writes are complete.
 The reply is a two-element array: the object length in bytes, and the CRC32C (Castagnoli) checksum that the server stored for the object.
 The client can calculate the checksum of the received bytes and compare it with this value.
 
-If `key` does not exist, the command returns nil.
+If `key` does not exist, or the module did not finish deleting it after an eviction or an RDB load, the command returns nil.
 The server looks up the key before it parses the regions and before it checks the session.
 Thus, a missing key returns nil even when the connection has no RDMA session.
 In `Tiered` mode, if too many disk operations run at the same time for the disk staging buffers, the command returns `ERR disk staging buffer pool exhausted; retry later`.
@@ -38,7 +38,8 @@ To read the payload over TCP instead, use [`BLOB.TCP_GET`](blob.tcp_get.md).
 To get only the length and checksum, use [`BLOB.INFO`](blob.info.md).
 If the server cannot post the transfer for 1 second (for example, because the client endpoint is gone), the command fails with `ERR RDMA write failed`.
 There is no other server-side timeout for the transfer.
-To stop a transfer, close the connection.
+Closing the connection does not stop a transfer: the server finishes the transfers that it already started.
+The client must keep its registered regions valid until it receives the reply.
 For more information, see [Valkey Large Object - RDMA Transfers](../topics/large-object-rdma.md).
 
 ## Reply
@@ -46,7 +47,7 @@ For more information, see [Valkey Large Object - RDMA Transfers](../topics/large
 One of the following:
 
 * Array: a two-element array, after all the RDMA writes are complete: the object length in bytes as an integer, and the CRC32C checksum of the object as an integer.
-* Null: if the key does not exist.
+* Null: if the key does not exist, or the module did not finish deleting it after an eviction or an RDB load.
 
 An error occurs if the memory regions are not valid or are too small for the object, if the connection has no RDMA session, if the RDMA write or a disk read fails, or if the key holds a value of a different type. See [Errors](../topics/large-object-rdma.md#errors) for all errors.
 

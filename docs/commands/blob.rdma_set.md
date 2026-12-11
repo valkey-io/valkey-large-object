@@ -30,6 +30,7 @@ The server reads `total-len` bytes from the regions in the order that you give t
 The total length of all the regions must be equal to or more than `total-len`.
 
 The server replies `OK` only after it reads all the bytes and stores the object.
+It also replies `OK` when it discards the write because a write to the same key that it received later was stored first.
 In the `Tiered` operating mode, the server replies only after the disk write is complete.
 
 The overwrite, write-order, keyspace event, and eviction behavior is the same as for [`BLOB.TCP_SET`](blob.tcp_set.md).
@@ -43,7 +44,7 @@ For more information, see [Valkey Large Object - RDMA Transfers](../topics/large
 
 ## Reply
 
-`OK` after the server reads all the bytes and stores the object.
+`OK` after the server reads all the bytes and stores the object, or discards it for a newer write to the same key.
 
 An error occurs if an argument is not valid, if the connection has no RDMA session, if the RDMA read fails or the checksum is different from the `CRC` value, if there is not sufficient memory or disk space, or if the key holds a value of a different type. See [Errors](../topics/large-object-rdma.md#errors) for all errors.
 

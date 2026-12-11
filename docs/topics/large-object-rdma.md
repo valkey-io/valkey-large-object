@@ -151,7 +151,7 @@ It runs libfabric over TCP sockets, so it is not for production and it is not fa
 In production on hosts without RDMA hardware, use the TCP commands.
 For a test on one host, you can also set `largeobj.fabric-interfaces` to `lo` to serve only on the loopback interface.
 
-If the provider does not start, the module loads and only the TCP commands are available.
+If the provider does not start, the module loads and only the TCP commands and `BLOB.INFO` are available.
 `BLOB.RDMA_HELLO` then fails with `ERR RDMA provider unavailable on this instance`.
 
 ## Multiple fabric interfaces
@@ -175,7 +175,7 @@ The `dram_rdma_registered_segments` field in `INFO largeobj` shows the number of
 
 If the server cannot post a transfer for 1 second (for example, because the client endpoint is gone), the command fails with `ERR RDMA read failed` or `ERR RDMA write failed`.
 There is no other server-side timeout or abort for a transfer.
-To stop a transfer, close the connection.
+Closing the connection does not stop a transfer: the server finishes the transfers that it already started.
 The client must keep its registered regions valid until it receives the reply.
 
 ## Errors

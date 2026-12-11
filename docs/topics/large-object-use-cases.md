@@ -104,6 +104,8 @@ for s in servers:
 # Host memory only: GPU memory (FI_HMEM) is not supported
 mr        = fi_mr_reg(buffer, buffer_size)
 rkey      = fi_mr_key(mr)
+# addr(buffer) + off assumes a provider that uses virtual addresses (FI_MR_VIRT_ADDR).
+# With other providers, pass off instead.
 
 # Save one block (the block is in buffer at offset off, size n)
 crc       = crc32c(buffer[off : off + n])
