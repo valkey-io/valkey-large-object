@@ -1,8 +1,0 @@
-version = 1
-
-# Documentation imported from valkey-io/valkey-doc, which licenses it CC-BY-SA-4.0.
-[[annotations]]
-path = ["docs/commands/**", "docs/topics/**", "docs/nav.yml"]
-precedence = "aggregate"
-SPDX-FileCopyrightText = "2026-present, Valkey contributors"
-SPDX-License-Identifier = "CC-BY-SA-4.0"
