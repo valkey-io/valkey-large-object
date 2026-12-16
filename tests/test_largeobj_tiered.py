@@ -2096,3 +2096,90 @@ class TestTieredStagingExhausted(ValkeyLargeObjTestCaseBase):
         # keep the ERR prefix, not regress to OOM.
         assert type(exc.value) is ResponseError, f"Expected ERR, got {type(exc.value).__name__}"
         held.join(timeout=10)
+
+
+# ─── Write-back SET (durable-sets no) ────────────────────────────────────────
+
+class TestTieredWriteBackSet(ValkeyLargeObjTestCaseBase):
+    """durable-sets no: a SET that fits max-promote-size is acked from the DRAM cache and
+    its file is written in the background."""
+
+    def get_module_args(self, data_dir, direct_io):
+        return (
+            f"operating-mode Tiered"
+            f" disk-dir {data_dir}"
+            f" disk-staging-size 4194304"
+            f" segment-size 4194304"
+            f" max-promote-size 1048576"
+            f" max-object-size 3145728"
+            f" durable-sets no"
+            f" direct-io no"
+            f" chunk-size 4096"
+            f" fabric-provider Emulated"
+        )
+
+    def write_back_sets(self, client):
+        return client.info('largeobj_error_metrics')['largeobj_write_back_sets']
+
+    def dat_files(self):
+        return glob.glob(os.path.join(self.data_dir, '*', '*.dat'))
+
+    def test_set_is_acked_from_dram_and_the_file_lands(self):
+        client = self.server.get_new_client()
+        payload = position_pattern(64 * 1024, 'W')
+        assert client.execute_command('BLOB.TCP_SET', 'wb_key', payload) == b'OK'
+        assert self.write_back_sets(client) == 1
+        assert client.execute_command('BLOB.TCP_GET', 'wb_key') == payload
+        wait_for_true(lambda: len(self.dat_files()) == 1)
+        # Written and released: the object leaves the pinned state and still reads back.
+        assert client.execute_command('BLOB.TCP_GET', 'wb_key') == payload
+
+    def test_overwrite_and_delete_leave_one_file_or_none(self):
+        client = self.server.get_new_client()
+        client.execute_command('BLOB.TCP_SET', 'wb_over', position_pattern(8192, 'A'))
+        newer = position_pattern(16384, 'B')
+        client.execute_command('BLOB.TCP_SET', 'wb_over', newer)
+        assert client.execute_command('BLOB.TCP_GET', 'wb_over') == newer
+        wait_for_true(lambda: len(self.dat_files()) == 1)
+        client.execute_command('DEL', 'wb_over')
+        wait_for_true(lambda: len(self.dat_files()) == 0)
+
+    def test_object_over_max_promote_size_takes_the_staging_path(self):
+        client = self.server.get_new_client()
+        payload = position_pattern(2 * MIB, 'L')
+        assert client.execute_command('BLOB.TCP_SET', 'wb_big', payload) == b'OK'
+        assert self.write_back_sets(client) == 0
+        assert client.execute_command('BLOB.TCP_GET', 'wb_big') == payload
+        # Acked after the file is written.
+        assert len(self.dat_files()) == 1
+
+    def test_many_sets_all_read_back(self):
+        client = self.server.get_new_client()
+        payloads = {f'wb_{i}': position_pattern(32 * 1024, chr(ord('a') + i % 26))
+                    for i in range(40)}
+        for key, payload in payloads.items():
+            assert client.execute_command('BLOB.TCP_SET', key, payload) == b'OK'
+        wait_for_true(lambda: len(self.dat_files()) == 40)
+        for key, payload in payloads.items():
+            assert client.execute_command('BLOB.TCP_GET', key) == payload
+
+
+class TestTieredDurableSetsDefault(ValkeyLargeObjTestCaseBase):
+    """durable-sets defaults to yes: no SET is acked from DRAM."""
+
+    def get_module_args(self, data_dir, direct_io):
+        return (
+            f"operating-mode Tiered"
+            f" disk-dir {data_dir}"
+            f" disk-staging-size 4194304"
+            f" segment-size 4194304"
+            f" max-promote-size 1048576"
+            f" direct-io no"
+            f" chunk-size 4096"
+            f" fabric-provider Emulated"
+        )
+
+    def test_set_is_not_written_back(self):
+        client = self.server.get_new_client()
+        client.execute_command('BLOB.TCP_SET', 'dur', position_pattern(4096, 'D'))
+        assert client.info('largeobj_error_metrics')['largeobj_write_back_sets'] == 0

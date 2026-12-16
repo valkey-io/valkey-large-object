@@ -257,6 +257,14 @@ lazy_static::lazy_static! {
     /// DEFAULT: yes (production path — always use O_DIRECT on XFS/NVMe instance store).
     pub static ref CFG_DIRECT_IO: AtomicBool = AtomicBool::new(true);
 
+    /// Whether a Tiered SET is acked only after its file is written. When "no", a SET that
+    /// fits `max-promote-size` is acked once its bytes are in the DRAM cache, and written
+    /// to disk in the background. Disk is charged before the ack. A crash or a disk error
+    /// before the write lands loses the object, which then reads as missing.
+    ///
+    /// DEFAULT: yes (acked after the file is written).
+    pub static ref CFG_DURABLE_SETS: AtomicBool = AtomicBool::new(true);
+
     /// When false, BLOB.* commands from clients are rejected. Existing keys are kept and
     /// replicated commands still apply. Default: true.
     pub static ref CFG_MODULE_ENABLED: AtomicBool = AtomicBool::new(DEFAULT_MODULE_ENABLED);
@@ -480,6 +488,10 @@ pub fn would_cross_memory_watermark(ctx: &Context, extra_bytes: u64) -> bool {
 
 pub fn direct_io() -> bool {
     CFG_DIRECT_IO.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn durable_sets() -> bool {
+    CFG_DURABLE_SETS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 pub fn module_enabled() -> bool {

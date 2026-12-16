@@ -347,6 +347,7 @@ valkey_module! {
             ["test-rdma-fail-partial", &*CFG_TEST_RDMA_FAIL_PARTIAL, false, ConfigurationFlags::HIDDEN | ConfigurationFlags::IMMUTABLE, None],
             ["test-fail-promotion-read", &*CFG_TEST_FAIL_PROMOTION_READ, false, ConfigurationFlags::HIDDEN | ConfigurationFlags::IMMUTABLE, None],
             ["direct-io", &*CFG_DIRECT_IO, true, ConfigurationFlags::IMMUTABLE, None],
+            ["durable-sets", &*CFG_DURABLE_SETS, true, ConfigurationFlags::DEFAULT, None],
             ["enabled", &*CFG_MODULE_ENABLED, DEFAULT_MODULE_ENABLED, ConfigurationFlags::DEFAULT, None],
         ],
         enum: [

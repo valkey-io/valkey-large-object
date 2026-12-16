@@ -14,6 +14,8 @@ use crate::{operating_mode, OperatingMode};
 
 pub static DISK_READ_ERRORS: AtomicU64 = AtomicU64::new(0);
 pub static DISK_WRITE_ERRORS: AtomicU64 = AtomicU64::new(0);
+/// SETs acked from the DRAM cache before their file was written (`durable-sets no`).
+pub static WRITE_BACK_SETS: AtomicU64 = AtomicU64::new(0);
 pub static RDMA_READ_ERRORS: AtomicU64 = AtomicU64::new(0);
 pub static RDMA_WRITE_ERRORS: AtomicU64 = AtomicU64::new(0);
 pub static DRAM_POOL_EXHAUSTED: AtomicU64 = AtomicU64::new(0);
@@ -411,6 +413,10 @@ fn error_metrics_section(ctx: &InfoContext) -> ValkeyResult<()> {
         .field(
             "set_finalize_stale",
             SET_FINALIZE_STALE.load(Ordering::Relaxed) as i64,
+        )?
+        .field(
+            "write_back_sets",
+            WRITE_BACK_SETS.load(Ordering::Relaxed) as i64,
         )?
         .field(
             "set_value_failures",
