@@ -29,6 +29,9 @@ talc = { version = "5", default-features = false, features = ["counters"] }
 # Pinned to the version talc itself uses so there is a single shared trait.
 allocator-api2 = { version = "0.4", default-features = false }
 
+[build-dependencies]
+cc = { version = "1", optional = true }
+
 [dev-dependencies]
 rstest = "0.23.0"
 tokio = { version = "1", features = ["macros"] }
@@ -56,3 +59,5 @@ default = ["min-valkey-compatibility-version-8-0"]
 enable-system-alloc = ["valkey-module/enable-system-alloc", "valkey-module/test-shims"]
 min-valkey-compatibility-version-8-0 = []
 test-harness = ["dep:ofi-libfabric-sys"]
+# InfiniBand / RoCE transport through UCX (needs libucx headers and libraries at build time).
+ucx = ["dep:cc"]

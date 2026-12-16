@@ -6,8 +6,9 @@ pub mod config;
 pub mod fabric;
 pub mod operand;
 pub mod session;
+pub mod ucx;
 
-pub use fabric::{commit, fabric, shutdown, Fabric};
+pub use fabric::{commit, fabric, shutdown, Fabric, Transfer};
 pub use session::Session;
 
 // ─── EFA Types ───────────────────────────────────────────────────────────────

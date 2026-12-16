@@ -172,7 +172,7 @@ fn initialize(ctx: &Context, _args: &[ValkeyString]) -> Status {
         .expect("failed to build tokio runtime");
 
     // Step 1: open the fabric.
-    let fabric = match transport::Fabric::start(&transport::config::configuration()) {
+    let fabric = match transport::Fabric::open() {
         Ok(fabric) => Some(fabric),
         Err(error) => {
             ctx.log_warning(&format!(
@@ -276,6 +276,8 @@ valkey_module! {
         ["BLOB.TCP_GET", commands::lo_tcp_get, "readonly fast", 1, 1, 1, "read largeobj fast"],
         ["BLOB.TCP_SET", commands::lo_tcp_set, "write deny-oom fast", 1, 1, 1, "write largeobj fast"],
         ["BLOB.RDMA_HELLO", commands::lo_rdma_hello, "fast", 0, 0, 0, "connection largeobj fast"],
+        ["BLOB.RDMA_REGISTER", commands::lo_rdma_register, "fast", 0, 0, 0, "connection largeobj fast"],
+        ["BLOB.RDMA_UNREGISTER", commands::lo_rdma_unregister, "fast", 0, 0, 0, "connection largeobj fast"],
         ["BLOB.RDMA_GET", commands::lo_rdma_get, "readonly fast", 1, 1, 1, "read largeobj fast"],
         ["BLOB.RDMA_SET", commands::lo_rdma_set, "write deny-oom fast", 1, 1, 1, "write largeobj fast"],
         ["BLOB.INFO", commands::lo_info, "readonly fast", 1, 1, 1, "read largeobj fast"],
