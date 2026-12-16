@@ -43,6 +43,7 @@ pub fn scaling_cron(ctx: &Context) {
 
     // 3. Proactive expand: grow before the pool fills so promotions don't
     //    stall on segment creation + EFA registration on the hot path.
+    pool.recheck_growth();
     let util = pool.utilization_ratio();
     let expanding = util > expand_watermark && pool.grow_in_background();
     if expanding {

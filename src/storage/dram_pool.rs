@@ -121,6 +121,10 @@ pub struct DRAMPool {
     /// True while a grow runs. Only one runs at a time: the RDMA registration limit counts
     /// published segments only, so two concurrent grows could each pass it and together exceed it.
     expanding: AtomicBool,
+    /// Tiered: set when `may_expand` refused a grow, so later callers skip it until the
+    /// scaling cron clears it. `may_expand` reads the server's memory through INFO, too costly for every
+    /// SET or promotion that finds a full pool.
+    grow_refused: AtomicBool,
     /// Admission filter and cache stats. `Some` in Tiered mode, `None` in Dram
     /// mode where the DRAMPool is the data, not a cache.
     pub cache: Option<TieredCache>,
@@ -135,6 +139,7 @@ impl DRAMPool {
             alloc_wait_count: AtomicU64::new(0),
             shrink_count: AtomicU64::new(0),
             expanding: AtomicBool::new(false),
+            grow_refused: AtomicBool::new(false),
             cache,
         }
     }
@@ -637,8 +642,16 @@ impl DRAMPool {
         // Join the expand that is running. Only an expand that really runs ever sets the
         // flag, so a caller that sees it set can wait for the wake that ends it.
         if !self.expanding.load(Ordering::Acquire) {
+            if self.grow_refused.load(Ordering::Relaxed) {
+                return false;
+            }
             // may_expand reads server memory: off the main thread that needs the server lock.
             if !super::nvme::with_server_lock(|ctx| self.may_expand(ctx)) {
+                // Tiered only: its callers fall back to NVMe or staging, so a refusal up to
+                // a tick old costs nothing. A Dram SET fails instead, so it checks every time.
+                if self.cache.is_some() {
+                    self.grow_refused.store(true, Ordering::Relaxed);
+                }
                 return false;
             }
             // Lost the race to another caller: that one runs the expand, this one joins it.
@@ -649,6 +662,12 @@ impl DRAMPool {
             }
         }
         true
+    }
+
+    /// Let the next caller of `grow_in_background` check `may_expand` again. The scaling cron
+    /// calls it every tick, so a refused grow is re-checked at most once a tick.
+    pub fn recheck_growth(&self) {
+        self.grow_refused.store(false, Ordering::Relaxed);
     }
 
     /// Grow the pool by one segment on the caller's thread: the last resort for a caller that
