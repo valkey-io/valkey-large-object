@@ -274,11 +274,33 @@ impl UringEngine {
         // Create ring on main thread — fail gracefully instead of panicking.
         let ring =
             io_uring::IoUring::new(256).map_err(|e| format!("io_uring init failed: {}", e))?;
-        // Register buffers on main thread.
-        if !iovecs.is_empty() {
+        // The DRAM ring grows and shrinks. Where the kernel has sparse tables (5.19+), its
+        // segments sit at their slot and a change updates only that slot. Otherwise (5.10)
+        // the table is dense and every change re-registers it whole.
+        let sparse = pool == PoolType::Dram
+            && ring
+                .submitter()
+                .register_buffers_sparse(super::MAX_SEGMENTS as u32)
+                .is_ok();
+        // Register buffers on main thread. Startup segments are slots 0..n, so the dense
+        // table and a sparse one starting at slot 0 match.
+        if sparse {
+            if !iovecs.is_empty() {
+                unsafe { ring.submitter().register_buffers_update(0, &iovecs, None) }
+                    .map_err(|e| format!("IORING_REGISTER_BUFFERS_UPDATE failed: {}", e))?;
+            }
+        } else if !iovecs.is_empty() {
             unsafe { ring.submitter().register_buffers(&iovecs) }
                 .map_err(|e| format!("IORING_REGISTER_BUFFERS failed: {}", e))?;
         }
+        if pool == PoolType::Dram {
+            valkey_module::logging::log_notice(if sparse {
+                "largeobj: DRAM io_uring table is sparse: a grow or shrink updates one slot"
+            } else {
+                "largeobj: DRAM io_uring table is dense: a grow or shrink rebuilds it whole"
+            });
+        }
+        let startup_segments = iovecs.len();
         let (tx, rx) = bounded::<IoRequest>(4096);
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_clone = shutdown.clone();
@@ -286,7 +308,7 @@ impl UringEngine {
         let poller = thread::Builder::new()
             .name(format!("lo-uring-poller-{:?}", pool))
             .spawn(move || {
-                Self::poller_loop(pool, rx, shutdown_clone, ring);
+                Self::poller_loop(pool, rx, shutdown_clone, ring, sparse, startup_segments);
             })
             .expect("failed to spawn io_uring poller thread");
         Ok(Self {
@@ -296,6 +318,25 @@ impl UringEngine {
         })
     }
 
+    /// Sparse DRAM table: register each new segment at its slot and clear each released
+    /// one, then mark the new ones registered so their I/O takes the fixed path. Only the
+    /// changed slots are pinned, so a grow costs one segment, not the whole table.
+    fn update_sparse(ring: &io_uring::IoUring, in_kernel: &mut [bool]) {
+        let dram_pool = super::get_dram_pool();
+        let updates = dram_pool.sparse_updates(in_kernel);
+        for (slot, iov) in &updates {
+            // SAFETY: a new segment's memory lives until it is released, and a released
+            // segment's slot is cleared here before the slot takes another.
+            unsafe {
+                ring.submitter()
+                    .register_buffers_update(*slot as u32, &[*iov], None)
+            }
+            .expect("largeobj: io_uring sparse buffer update failed");
+            in_kernel[*slot as usize] = !iov.iov_base.is_null();
+        }
+        dram_pool.mark_sparse_registered(&updates);
+    }
+
     /// The CQ poller loop — owns one pool's io_uring ring (received fully
     /// initialized). `pool` selects which pool's table a rebuild rebuilds.
     fn poller_loop(
@@ -303,7 +344,15 @@ impl UringEngine {
         rx: Receiver<IoRequest>,
         shutdown: Arc<AtomicBool>,
         mut ring: io_uring::IoUring,
+        sparse: bool,
+        startup_segments: usize,
     ) {
+        // Sparse table: which slots the kernel holds a buffer at.
+        let mut in_kernel = vec![false; if sparse { super::MAX_SEGMENTS } else { 0 }];
+        in_kernel
+            .iter_mut()
+            .take(startup_segments)
+            .for_each(|r| *r = true);
         let mut pending: HashMap<u64, PendingOp> = HashMap::new();
         let mut next_token: u64 = 1;
         let mut channel_alive = true;
@@ -388,6 +437,13 @@ impl UringEngine {
                 let token = next_token;
                 next_token += 1;
                 let (sqe, op) = match req {
+                    // Sparse table: update the changed slots now. Ops in flight use other
+                    // slots, and a slot is cleared only once its segment is released, so
+                    // nothing waits.
+                    IoRequest::Rebuild if sparse => {
+                        Self::update_sparse(&ring, &mut in_kernel);
+                        continue;
+                    }
                     IoRequest::Rebuild => {
                         // The rebuild is now pending. New promotions are skipped
                         // (REBUILD_PENDING) and the top-of-loop check rebuilds the

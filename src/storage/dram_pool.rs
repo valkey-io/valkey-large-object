@@ -337,6 +337,16 @@ impl DRAMPool {
         self.pool.rebuild_dense_iovecs()
     }
 
+    /// See `SegmentPool::sparse_updates`.
+    pub fn sparse_updates(&self, in_kernel: &[bool]) -> Vec<(u16, libc::iovec)> {
+        self.pool.sparse_updates(in_kernel)
+    }
+
+    /// See `SegmentPool::mark_sparse_registered`.
+    pub fn mark_sparse_registered(&self, updated: &[(u16, libc::iovec)]) {
+        self.pool.mark_sparse_registered(updated)
+    }
+
     /// See `SegmentPool::io_uring_registered_count`.
     pub fn io_uring_registered_count(&self) -> usize {
         self.pool.io_uring_registered_count()

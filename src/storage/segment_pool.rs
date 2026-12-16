@@ -503,9 +503,9 @@ impl SegmentPool {
     // ─── Expand / Shrink ─────────────────────────────────────────────────────
 
     /// Add `seg`, already built and registered, in the first empty slot (else append). Its
-    /// `iovec_index` is a placeholder until the post-expand dense rebuild assigns the real
-    /// one; it is unregistered with io_uring until then, so the placeholder never reaches the
-    /// kernel.
+    /// `iovec_index` is the slot: final for a sparse table, a placeholder until the dense
+    /// rebuild for a dense one. Either way it is unregistered with io_uring until the ring
+    /// updates its table, so no fixed op uses it before then.
     ///
     /// Cheap: no allocation or registration happens here, so any thread may call it. Returns
     /// the slot index, or `None` if this pool already has `MAX_SEGMENTS` segments (`seg` drops,
@@ -516,17 +516,19 @@ impl SegmentPool {
         if segment_count >= super::MAX_SEGMENTS {
             return None;
         }
-        seg.iovec_index = segment_count as u16; // placeholder
-        let slot = match st.slots.iter().position(|s| s.is_none()) {
-            Some(i) => {
-                st.slots[i] = Some(seg);
-                i
-            }
-            None => {
-                st.slots.push(Some(seg));
-                st.slots.len() - 1
-            }
-        };
+        let slot = st
+            .slots
+            .iter()
+            .position(|s| s.is_none())
+            .unwrap_or(st.slots.len());
+        // A sparse table indexes segments by slot. A dense one renumbers them in the rebuild,
+        // so the slot is a placeholder there.
+        seg.iovec_index = slot as u16;
+        if slot == st.slots.len() {
+            st.slots.push(Some(seg));
+        } else {
+            st.slots[slot] = Some(seg);
+        }
 
         Some(slot as u16)
     }
@@ -677,6 +679,41 @@ impl SegmentPool {
             seg.mark_io_uring_registered();
         }
         out
+    }
+
+    /// Sparse table: the slot changes the ring must make so its table matches the pool.
+    /// `in_kernel[slot]` is what the ring registered at each slot. Returns each slot to set,
+    /// with the segment's iovec, or an empty iovec for a released segment, whose pages the
+    /// table must stop pinning. The caller updates the kernel table, then calls
+    /// `mark_sparse_registered` with the same list.
+    pub fn sparse_updates(&self, in_kernel: &[bool]) -> Vec<(u16, libc::iovec)> {
+        let st = self.state.read().expect("state lock unavailable");
+        let empty = libc::iovec {
+            iov_base: std::ptr::null_mut(),
+            iov_len: 0,
+        };
+        let mut out = Vec::new();
+        for (slot, registered) in in_kernel.iter().enumerate() {
+            match st.slots.get(slot).and_then(Option::as_ref) {
+                Some(seg) if !seg.is_io_uring_registered() => out.push((slot as u16, seg.iovec())),
+                None if *registered => out.push((slot as u16, empty)),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// Mark the segments a sparse update registered. A slot whose segment changed since
+    /// `sparse_updates` is left unregistered: its new segment goes in the next update.
+    pub fn mark_sparse_registered(&self, updated: &[(u16, libc::iovec)]) {
+        let st = self.state.read().expect("state lock unavailable");
+        for (slot, iov) in updated {
+            if let Some(Some(seg)) = st.slots.get(*slot as usize) {
+                if seg.iovec().iov_base == iov.iov_base {
+                    seg.mark_io_uring_registered();
+                }
+            }
+        }
     }
 
     /// Count of segments marked io_uring-registered. Below the pool's segment
