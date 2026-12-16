@@ -18,7 +18,7 @@
 //! chunks arrive (`let mut crc: u32 = 0`) and compares against the client-provided
 //! value on completion. Neither ObjectContext nor StreamingContext needs CRC state.
 
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use tokio::sync::watch;
 
 use super::cache_policy::{now_minutes, AccessStats};
@@ -93,6 +93,9 @@ pub struct ObjectContext {
     promotion_failure: AtomicU8,
     /// LFU access score for the cache policy.
     pub stats: AccessStats,
+    /// Set by every serve from DRAM. A write-back SET keeps its DRAM copy after the
+    /// flush only if a GET read it meanwhile.
+    pub read: AtomicBool,
 }
 
 impl ObjectContext {
@@ -104,6 +107,7 @@ impl ObjectContext {
             progress_tx: std::sync::Mutex::new(None),
             promotion_failure: AtomicU8::new(PromotionFailureReason::None as u8),
             stats: AccessStats::new(now_minutes()),
+            read: AtomicBool::new(false),
         }
     }
 
@@ -117,6 +121,7 @@ impl ObjectContext {
             progress_tx: std::sync::Mutex::new(Some(tx)),
             promotion_failure: AtomicU8::new(PromotionFailureReason::None as u8),
             stats: AccessStats::new(now_minutes()),
+            read: AtomicBool::new(false),
         }
     }
 

@@ -419,6 +419,10 @@ fn error_metrics_section(ctx: &InfoContext) -> ValkeyResult<()> {
             WRITE_BACK_SETS.load(Ordering::Relaxed) as i64,
         )?
         .field(
+            "write_back_backlog_bytes",
+            crate::engine::write_back_backlog_bytes() as i64,
+        )?
+        .field(
             "set_value_failures",
             SET_VALUE_FAILURES.load(Ordering::Relaxed) as i64,
         )?

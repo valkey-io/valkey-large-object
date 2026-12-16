@@ -798,17 +798,20 @@ fn cmd_set_tiered(
     // does not fit, or finds the DRAM pool full, growing, or mid-rebuild, takes the
     // staging path below like any other.
     if !crate::durable_sets() && obj_len <= crate::max_promote_size() {
-        if let Some(buffers) = storage::get_dram_pool().alloc_without_waiting(obj_len) {
-            cmd_set_write_back(
-                key_name,
-                obj_len,
-                data_source,
-                thread_ctx,
-                object_id,
-                old_oid,
-                buffers,
-            );
-            return;
+        if let Some(backlog) = WriteBackBacklog::reserve(obj_len) {
+            if let Some(buffers) = storage::get_dram_pool().alloc_without_waiting(obj_len) {
+                cmd_set_write_back(
+                    key_name,
+                    obj_len,
+                    data_source,
+                    thread_ctx,
+                    object_id,
+                    old_oid,
+                    buffers,
+                    backlog,
+                );
+                return;
+            }
         }
     }
     let max_buffers = crate::max_buffers_per_op();
@@ -885,7 +888,8 @@ fn cmd_set_tiered(
 /// Tiered SET acked from the DRAM cache (`durable-sets no`). The bytes land in DRAM
 /// buffers, the disk is charged and the file opened (so ENOSPC and open errors still
 /// fail the SET before the ack), the key commits, the client is acked, and only then the
-/// file is written from the DRAM buffers.
+/// file is written from the DRAM buffers. Its bytes count in the write-back backlog until
+/// then. Once written, its DRAM copy is dropped unless a GET read it.
 ///
 /// Until the write lands the object is unevictable: the task holds the `ObjectContext`
 /// (the DRAM evictor takes only objects the map alone holds) and the file's
@@ -904,6 +908,7 @@ fn cmd_set_write_back(
     object_id: ObjectId,
     old_oid: Option<ObjectId>,
     buffers: Vec<storage::SegmentBuffer>,
+    backlog: WriteBackBacklog,
 ) {
     let unevictable = (
         storage::UnevictableOID::new(object_id),
@@ -912,7 +917,8 @@ fn cmd_set_write_back(
     // The context owns the buffers from here: every early return frees them by Drop.
     let obj_ctx = Arc::new(ObjectContext::new_ready(buffers));
     crate::runtime_handle().spawn(async move {
-        let _unevictable = unevictable;
+        // Both held until the task ends: the flush has landed or failed.
+        let _keep = (unevictable, backlog);
         let dram_pool = storage::get_dram_pool();
         let chunk_size = crate::chunk_size();
         let (crc, client_crc) =
@@ -1027,8 +1033,44 @@ fn cmd_set_write_back(
             if Arc::strong_count(&object_file) > 1 {
                 nvme::abandon_unwritten(object_id, hint);
             }
+        } else if !obj_ctx.read.load(Ordering::Relaxed) {
+            // On disk now. Unless a GET read it meanwhile, drop the DRAM copy: SETs would
+            // otherwise fill the cache with objects nobody read and push out the ones GETs
+            // read. A later GET promotes it like any other object.
+            dram_pool.remove_object(&object_id);
         }
     });
+}
+
+/// Bytes of write-back SETs whose file is not written yet. INFO `write_back_backlog_bytes`.
+static WRITE_BACK_BACKLOG: AtomicU64 = AtomicU64::new(0);
+
+pub fn write_back_backlog_bytes() -> u64 {
+    WRITE_BACK_BACKLOG.load(Ordering::Relaxed)
+}
+
+/// One write-back SET's share of the backlog, released when its flush ends. The backlog is
+/// capped at `disk-staging-size`, the most a durable SET load can have waiting on the disk:
+/// past it a SET takes the staging path, so write-back never queues more on the disk than
+/// durable SETs can.
+struct WriteBackBacklog(u64);
+
+impl WriteBackBacklog {
+    fn reserve(bytes: u64) -> Option<Self> {
+        let cap = crate::nvme_staging_size() as u64;
+        WRITE_BACK_BACKLOG
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                (cur + bytes <= cap).then_some(cur + bytes)
+            })
+            .ok()
+            .map(|_| Self(bytes))
+    }
+}
+
+impl Drop for WriteBackBacklog {
+    fn drop(&mut self) {
+        WRITE_BACK_BACKLOG.fetch_sub(self.0, Ordering::Relaxed);
+    }
 }
 
 /// The per-transport variant of a Tiered NVMe SET — the ONLY thing that differs
@@ -1197,6 +1239,7 @@ fn cmd_get_from_dram(
     if let Some(cache) = &dram_pool.cache {
         cache.stats.record_hit(&obj_ctx.stats);
     }
+    obj_ctx.read.store(true, Ordering::Relaxed);
     match transport {
         Transport::Tcp => {
             if crate::bench_mode() {

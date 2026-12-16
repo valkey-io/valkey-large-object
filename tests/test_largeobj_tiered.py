@@ -2153,6 +2153,17 @@ class TestTieredWriteBackSet(ValkeyLargeObjTestCaseBase):
         # Acked after the file is written.
         assert len(self.dat_files()) == 1
 
+    def test_unread_object_leaves_dram_once_written(self):
+        client = self.server.get_new_client()
+        base = client.info('largeobj_dram')['largeobj_dram_objects']
+        payload = position_pattern(64 * 1024, 'U')
+        assert client.execute_command('BLOB.TCP_SET', 'wb_unread', payload) == b'OK'
+        wait_for_true(lambda: len(self.dat_files()) == 1)
+        wait_for_equal(lambda: client.info('largeobj_error_metrics')
+                       ['largeobj_write_back_backlog_bytes'], 0)
+        wait_for_equal(lambda: client.info('largeobj_dram')['largeobj_dram_objects'], base)
+        assert client.execute_command('BLOB.TCP_GET', 'wb_unread') == payload
+
     def test_many_sets_all_read_back(self):
         client = self.server.get_new_client()
         payloads = {f'wb_{i}': position_pattern(32 * 1024, chr(ord('a') + i % 26))

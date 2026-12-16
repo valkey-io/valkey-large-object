@@ -87,7 +87,7 @@ pub fn is_main_thread() -> bool {
 /// Register a segment with EFA on every fabric service; no-op when no fabric is up. A failure is
 /// fatal and panics: an unregistered segment can't be served over EFA (the per-transfer fallback
 /// fails the same way) and the failure isn't transient, so a retry won't help. Single owner of
-/// this fatal-on-failure policy — startup and `add_segment` both call it.
+/// this fatal-on-failure policy — startup and `add_segments` both call it.
 pub fn efa_register_segment(slice: &'static [u8]) {
     let Some(fabric) = transport::fabric::fabric() else {
         return; // TCP-only: no fabric, nothing to register.
@@ -317,6 +317,8 @@ valkey_module! {
              ConfigurationFlags::DEFAULT, None, None],
             ["smartlog-poll-secs", &*CFG_SMARTLOG_POLL_SECS, DEFAULT_SMARTLOG_POLL_SECS, MIN_SMARTLOG_POLL_SECS, MAX_SMARTLOG_POLL_SECS,
              ConfigurationFlags::IMMUTABLE, None, None],
+            ["scaling-grow-segments", &*CFG_SCALING_GROW_SEGMENTS, DEFAULT_SCALING_GROW_SEGMENTS, MIN_SCALING_GROW_SEGMENTS, MAX_SCALING_GROW_SEGMENTS,
+             ConfigurationFlags::DEFAULT, None, None],
             ["scaling-expand-watermark", &*CFG_SCALING_EXPAND_WATERMARK, DEFAULT_SCALING_EXPAND_WATERMARK, MIN_SCALING_EXPAND_WATERMARK, MAX_SCALING_EXPAND_WATERMARK,
              ConfigurationFlags::DEFAULT, None, None],
             ["max-object-size", &*CFG_MAX_OBJECT_SIZE, DEFAULT_MAX_OBJECT_SIZE, MIN_MAX_OBJECT_SIZE, MAX_MAX_OBJECT_SIZE,
