@@ -559,8 +559,15 @@ impl SegmentPool {
                 })
             })
             .collect();
-        candidates.sort_by_key(|&(_, bytes)| bytes);
-        candidates.truncate(n);
+        // Every SET acked from DRAM and every promotion runs this on the main thread, over
+        // every segment: select the `n` emptiest instead of sorting them all. Ties keep slot
+        // order, as a stable sort by bytes would.
+        let key = |&(i, bytes): &(usize, usize)| (bytes, i);
+        if candidates.len() > n {
+            candidates.select_nth_unstable_by_key(n, key);
+            candidates.truncate(n);
+        }
+        candidates.sort_unstable_by_key(key);
         candidates
     }
 
