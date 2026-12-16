@@ -317,6 +317,8 @@ valkey_module! {
              ConfigurationFlags::DEFAULT, None, None],
             ["smartlog-poll-secs", &*CFG_SMARTLOG_POLL_SECS, DEFAULT_SMARTLOG_POLL_SECS, MIN_SMARTLOG_POLL_SECS, MAX_SMARTLOG_POLL_SECS,
              ConfigurationFlags::IMMUTABLE, None, None],
+            ["write-back-backlog-size", &*CFG_WRITE_BACK_BACKLOG_SIZE, DEFAULT_WRITE_BACK_BACKLOG_SIZE, MIN_WRITE_BACK_BACKLOG_SIZE, MAX_WRITE_BACK_BACKLOG_SIZE,
+             ConfigurationFlags::MEMORY, None, None],
             ["scaling-grow-segments", &*CFG_SCALING_GROW_SEGMENTS, DEFAULT_SCALING_GROW_SEGMENTS, MIN_SCALING_GROW_SEGMENTS, MAX_SCALING_GROW_SEGMENTS,
              ConfigurationFlags::DEFAULT, None, None],
             ["scaling-expand-watermark", &*CFG_SCALING_EXPAND_WATERMARK, DEFAULT_SCALING_EXPAND_WATERMARK, MIN_SCALING_EXPAND_WATERMARK, MAX_SCALING_EXPAND_WATERMARK,

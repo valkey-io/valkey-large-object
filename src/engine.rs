@@ -1093,14 +1093,12 @@ pub fn write_back_backlog_bytes() -> u64 {
 }
 
 /// One write-back SET's share of the backlog, released when its flush ends. The backlog is
-/// capped at `disk-staging-size`, the most a durable SET load can have waiting on the disk:
-/// past it a SET takes the staging path, so write-back never queues more on the disk than
-/// durable SETs can.
+/// capped at `write-back-backlog-size`: past it a SET takes the staging path.
 struct WriteBackBacklog(u64);
 
 impl WriteBackBacklog {
     fn reserve(bytes: u64) -> Option<Self> {
-        let cap = crate::nvme_staging_size() as u64;
+        let cap = crate::write_back_backlog_size();
         WRITE_BACK_BACKLOG
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
                 (cur + bytes <= cap).then_some(cur + bytes)

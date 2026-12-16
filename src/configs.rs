@@ -111,6 +111,10 @@ pub const MAX_VICTIM_SAMPLE_SIZE: i64 = 64;
 pub const DEFAULT_MAX_CACHED_FDS: i64 = 16_384;
 pub const MIN_MAX_CACHED_FDS: i64 = 0;
 pub const MAX_MAX_CACHED_FDS: i64 = 1_048_576;
+// write-back-backlog-size
+pub const DEFAULT_WRITE_BACK_BACKLOG_SIZE: i64 = 1024 * 1024 * 1024; // 1 GiB
+pub const MIN_WRITE_BACK_BACKLOG_SIZE: i64 = 0;
+pub const MAX_WRITE_BACK_BACKLOG_SIZE: i64 = i64::MAX;
 // scaling-grow-segments
 pub const DEFAULT_SCALING_GROW_SEGMENTS: i64 = 1;
 pub const MIN_SCALING_GROW_SEGMENTS: i64 = 1;
@@ -236,6 +240,12 @@ lazy_static::lazy_static! {
     /// the lowest LFU score among samples. The cache holds at most what fits in the
     /// module range; a larger value is clamped with a warning.
     pub static ref CFG_MAX_CACHED_FDS: AtomicI64 = AtomicI64::new(DEFAULT_MAX_CACHED_FDS);
+
+    /// `durable-sets no`: most bytes of acked SETs whose file is not written yet. Past it a
+    /// SET takes the staging path. Bounds how long a SET that reaches the disk queues behind
+    /// the flushes: 1 GiB is about 35 ms at 250 Gbps of disk writes. 0 turns write-back off.
+    /// Default: 1 GiB.
+    pub static ref CFG_WRITE_BACK_BACKLOG_SIZE: AtomicI64 = AtomicI64::new(DEFAULT_WRITE_BACK_BACKLOG_SIZE);
 
     /// Most DRAM segments one grow adds, built in parallel (fewer when the memory watermark
     /// or the RDMA registration limit allows fewer). One 1 GiB segment takes about 250 ms
@@ -408,6 +418,10 @@ pub fn max_promote_size() -> u64 {
 
 pub fn bench_mode() -> bool {
     CFG_BENCH_MODE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn write_back_backlog_size() -> u64 {
+    CFG_WRITE_BACK_BACKLOG_SIZE.load(std::sync::atomic::Ordering::Relaxed) as u64
 }
 
 pub fn scaling_grow_segments() -> usize {
