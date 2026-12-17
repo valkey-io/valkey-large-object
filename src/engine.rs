@@ -838,7 +838,16 @@ fn cmd_set_tiered(
     // Write-back: ack from the DRAM cache and write the file in the background. A SET that
     // does not fit, or finds the DRAM pool full, growing, or mid-rebuild, takes the
     // staging path below like any other.
-    if !crate::durable_sets() && obj_len <= crate::max_promote_size() {
+    //
+    // A SET that finds the backlog full means SETs arrive faster than the disk writes them.
+    // Write-back then only queues SETs behind the backlog, so it turns off for
+    // WRITE_BACK_PAUSE_MS and every SET takes the staging path; it turns back on after that
+    // and trips again if the disk is still behind.
+    let now = monotonic_ms();
+    if !crate::durable_sets()
+        && obj_len <= crate::max_promote_size()
+        && !WRITE_BACK_SWITCH.paused(now)
+    {
         if let Some(backlog) = WriteBackBacklog::reserve(obj_len) {
             if let Some(buffers) = storage::get_dram_pool().alloc_without_waiting(obj_len) {
                 cmd_set_write_back(
@@ -853,6 +862,10 @@ fn cmd_set_tiered(
                 );
                 return;
             }
+        } else if obj_len <= crate::write_back_backlog_size() && WRITE_BACK_SWITCH.trip(now) {
+            // An object bigger than the whole cap never fits; that says nothing about the
+            // disk, so only one that would fit an empty backlog trips the switch.
+            info::WRITE_BACK_PAUSES.fetch_add(1, Ordering::Relaxed);
         }
     }
     let max_buffers = crate::max_buffers_per_op();
@@ -1111,6 +1124,51 @@ impl WriteBackBacklog {
 impl Drop for WriteBackBacklog {
     fn drop(&mut self) {
         WRITE_BACK_BACKLOG.fetch_sub(self.0, Ordering::Relaxed);
+    }
+}
+
+/// How long write-back stays off after a SET finds the backlog full. Draining a full 1 GiB
+/// backlog takes about 31 ms at 273 Gbps, well under 1% of this, so the drain stays out of
+/// the SET tail while the disk is saturated.
+const WRITE_BACK_PAUSE_MS: u64 = 5_000;
+
+static WRITE_BACK_SWITCH: WriteBackSwitch = WriteBackSwitch::new();
+
+/// Whether write-back is paused. INFO `write_back_paused`.
+pub fn write_back_paused() -> bool {
+    WRITE_BACK_SWITCH.paused(monotonic_ms())
+}
+
+/// Milliseconds since the first call, from a monotonic clock.
+fn monotonic_ms() -> u64 {
+    static START: std::sync::LazyLock<std::time::Instant> =
+        std::sync::LazyLock::new(std::time::Instant::now);
+    START.elapsed().as_millis() as u64
+}
+
+/// Turns write-back off until a deadline. Times are `monotonic_ms` values.
+struct WriteBackSwitch {
+    paused_until: AtomicU64,
+}
+
+impl WriteBackSwitch {
+    const fn new() -> Self {
+        Self {
+            paused_until: AtomicU64::new(0),
+        }
+    }
+
+    fn paused(&self, now: u64) -> bool {
+        now < self.paused_until.load(Ordering::Relaxed)
+    }
+
+    /// Pauses write-back for WRITE_BACK_PAUSE_MS from `now`. True if it was on, so racing
+    /// workers that hit the full backlog together count one pause.
+    fn trip(&self, now: u64) -> bool {
+        let prev = self
+            .paused_until
+            .fetch_max(now + WRITE_BACK_PAUSE_MS, Ordering::Relaxed);
+        prev <= now
     }
 }
 
@@ -1451,5 +1509,31 @@ async fn serve_coalesced_waiter(
             // DISK_READ_ERRORS (the leader already counted the real failure).
             thread_ctx.reply(Err(ValkeyError::Str(errors::ERR_DISK_READ)));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_back_switch_pauses_then_resumes() {
+        let switch = WriteBackSwitch::new();
+        assert!(!switch.paused(0));
+        assert!(switch.trip(100));
+        assert!(switch.paused(100));
+        assert!(switch.paused(100 + WRITE_BACK_PAUSE_MS - 1));
+        assert!(!switch.paused(100 + WRITE_BACK_PAUSE_MS));
+    }
+
+    #[test]
+    fn write_back_switch_counts_one_pause_per_trip() {
+        let switch = WriteBackSwitch::new();
+        assert!(switch.trip(100));
+        // A second worker hitting the full backlog while paused does not count again.
+        assert!(!switch.trip(101));
+        assert!(switch.paused(101 + WRITE_BACK_PAUSE_MS - 1));
+        // Once the pause ends, the next trip counts.
+        assert!(switch.trip(200 + WRITE_BACK_PAUSE_MS));
     }
 }

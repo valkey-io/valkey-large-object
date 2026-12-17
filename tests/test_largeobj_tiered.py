@@ -2164,6 +2164,21 @@ class TestTieredWriteBackSet(ValkeyLargeObjTestCaseBase):
         wait_for_equal(lambda: client.info('largeobj_dram')['largeobj_dram_objects'], base)
         assert client.execute_command('BLOB.TCP_GET', 'wb_unread') == payload
 
+    def test_object_bigger_than_the_cap_does_not_pause_write_back(self):
+        client = self.server.get_new_client()
+        client.execute_command('CONFIG', 'SET', 'largeobj.write-back-backlog-size', '16384')
+        try:
+            payload = position_pattern(64 * 1024, 'C')
+            assert client.execute_command('BLOB.TCP_SET', 'wb_cap', payload) == b'OK'
+            metrics = client.info('largeobj_error_metrics')
+            assert metrics['largeobj_write_back_sets'] == 0
+            assert metrics['largeobj_write_back_pauses'] == 0
+            assert metrics['largeobj_write_back_paused'] == 0
+            assert client.execute_command('BLOB.TCP_GET', 'wb_cap') == payload
+        finally:
+            client.execute_command('CONFIG', 'SET', 'largeobj.write-back-backlog-size',
+                                   str(1024 ** 3))
+
     def test_many_sets_all_read_back(self):
         client = self.server.get_new_client()
         payloads = {f'wb_{i}': position_pattern(32 * 1024, chr(ord('a') + i % 26))
