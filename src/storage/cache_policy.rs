@@ -1,5 +1,5 @@
 //! Cache policy primitives shared by DRAMPool and FdPool (see
-//! `docs/CACHE_POLICY_DESIGN.md`): `AccessStats` (Valkey-style LFU score),
+//! `design/CACHE_POLICY_DESIGN.md`): `AccessStats` (Valkey-style LFU score),
 //! `OIDIndexedMap` (an `IndexMap` with sampled reclaim), and the Tiered-only
 //! `AdmissionFilter`, `CacheStats` and `TieredCache`. Only `AdmissionFilter`
 //! locks; the pools call the rest under their own locks.

@@ -2,16 +2,17 @@
 
 A Valkey module that stores large binary values (for example model data or cache blocks for machine learning inference) in DRAM or in files on a local NVMe disk.
 Clients send and get the values over the normal Valkey connection, or with RDMA directly to and from registered client memory.
-The module does not keep data across a restart, in either mode (see [No persistence](docs/GETTING_STARTED.md#no-persistence)).
+The module does not keep data across a restart, in either mode (see [Persistence behavior](docs/topics/large-object.md#persistence-behavior)).
 
 > **Note:** valkey-large-object is at version 0.x.
 > Commands, arguments, replies, and configuration can change before version 1.0.
 
 ## Getting started
 
-- [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md): requirements, build, load the module, first commands, and behavior to know (no persistence, transactions, eviction).
-- [docs/COMMANDS.md](docs/COMMANDS.md): command reference, the RDMA flow, and the configurations that you are most likely to change.
-  This repository has no RDMA client library; a client must implement the flow in [RDMA overview](docs/COMMANDS.md#rdma-overview) with libfabric.
+- [Overview](docs/topics/large-object.md): key concepts and limitations (no persistence, transactions, cluster mode).
+- [Getting started](docs/topics/large-object-getting-started.md): requirements, build, load the module, and first commands.
+- [Command reference](docs/commands/), [RDMA transfers](docs/topics/large-object-rdma.md), and [Configuration and monitoring](docs/topics/large-object-configuration.md).
+  This repository has no RDMA client library; a client must implement the flow in [Session model](docs/topics/large-object-rdma.md#session-model) with libfabric.
 
 ## Architecture
 
@@ -37,7 +38,7 @@ Storage is organized as segments (large blocks of memory that the module reserve
 | `BLOB.INFO key [LEN\|CRC\|TIER]` | Object metadata. No transport involved. |
 | `DEL key` | Native Valkey DEL. Triggers module free callback (cleans up NVMe file + pool buffers). |
 
-The data commands are blocking commands, so they cannot run in transactions, scripts, functions, or module calls. See [docs/COMMANDS.md](docs/COMMANDS.md) for syntax, replies, and errors.
+The data commands are blocking commands, so they cannot run in transactions, scripts, functions, or module calls. See the [command reference](docs/commands/) for syntax, replies, and errors.
 
 ## Build
 
@@ -46,11 +47,11 @@ cargo build --release
 # Output: target/release/libvalkey_large_object.so
 ```
 
-The build needs libfabric 2.0 or later with development files, found with `pkg-config`, and `libclang-dev`. See [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md#requirements).
+The build needs libfabric 2.0 or later with development files, found with `pkg-config`, and `libclang-dev`. See [Requirements](docs/topics/large-object-getting-started.md#requirements).
 
 ## Run
 
-Set the configurations with their full `largeobj.` names after `--loadmodule`, as config directives after the `loadmodule` line in `valkey.conf`, or with `MODULE LOADEX` (see [Configuration](docs/COMMANDS.md#configuration)). Memory sizes can have units, such as `64mb`. The DRAM limit is the core Valkey `maxmemory` setting: the DRAM pool grows one segment at a time up to it. When a fabric is up, `largeobj.max-rdma-registered-bytes` also limits the DRAM pool, and the maximum number of segments limits it too (see `largeobj.segment-size` in [Configuration](#configuration)). With `maxmemory-policy allkeys-lru`, as in the examples, a write to a full module evicts large objects and does not fail with `OOM`.
+Set the configurations with their full `largeobj.` names after `--loadmodule`, as config directives after the `loadmodule` line in `valkey.conf`, or with `MODULE LOADEX` (see [Set configurations](docs/topics/large-object-configuration.md#set-configurations)). Memory sizes can have units, such as `64mb`. The DRAM limit is the core Valkey `maxmemory` setting: the DRAM pool grows one segment at a time up to it. When a fabric is up, `largeobj.max-rdma-registered-bytes` also limits the DRAM pool, and the maximum number of segments limits it too (see `largeobj.segment-size` in [Configuration](#configuration)). With `maxmemory-policy allkeys-lru`, as in the examples, a write to a full module evicts large objects and does not fail with `OOM`.
 
 Get Valkey from [valkey.io/download](https://valkey.io/download/). If libfabric is not in a default library path, set `LD_LIBRARY_PATH` to its `lib` directory.
 
@@ -105,7 +106,7 @@ When adding new code: use EFA/NVMe freely in Rust identifiers, doc comments, and
 | `largeobj.operating-mode` | `Dram` | No | `Dram` (DRAM-only) or `Tiered` (DRAM cache + NVMe). |
 | `largeobj.disk-dir` | (empty) | No | Dedicated directory for NVMe object files, on XFS (the only supported file system). Required in Tiered mode. Must support O_DIRECT. Its parent must be writable. **Deleted with all its contents at startup and shutdown: see the [warning](#tiered-mode-dram-cache--nvme).** |
 | `largeobj.disk-dir-shards` | 1024 | No | Tiered: subdirectories of `largeobj.disk-dir` that object files are spread over, by object ID, so creates and unlinks do not all serialize on one directory lock. Min 1, max 65536. |
-| `largeobj.segment-size` | 1GB | No | Size of each DRAM pool segment and disk staging segment. 1MB to 1GB. Must be at least twice `largeobj.chunk-size`. At most 16384 segments per pool (see [Configuration](docs/COMMANDS.md#configuration)). |
+| `largeobj.segment-size` | 1GB | No | Size of each DRAM pool segment and disk staging segment. 1MB to 1GB. Must be at least twice `largeobj.chunk-size`. At most 16384 segments per pool (see [Configuration parameters](docs/topics/large-object-configuration.md#configuration-parameters)). |
 | `largeobj.disk-maxmemory` | 0 (unlimited) | Yes | Max NVMe disk usage. Each file counts as its length rounded up to 4KB, or, on a striped XFS, to the stripe unit for files of at least one stripe unit. On XFS, each file also counts its inode. A file also counts any metadata blocks outside its inode (`largeobj_disk_metadata_spills`). 0 = unlimited. |
 | `largeobj.disk-staging-size` | 1GB | No | Total size of the DRAM staging buffers for NVMe I/O. Min 1MB. |
 | `largeobj.max-object-size` | 512MB | Yes | Maximum allowed object size for BLOB.TCP_SET / BLOB.RDMA_SET. Min 1 byte. Dram: an object must fit in one segment. BLOB.TCP_SET is also limited by the core `proto-max-bulk-len` (default 512MB). |
@@ -123,7 +124,7 @@ When adding new code: use EFA/NVMe freely in Rust identifiers, doc comments, and
 | `largeobj.promote-min-hits` | 1 | Yes | Tiered: number of disk reads of an object; the read that reaches this number promotes it to DRAM. 1 = promote on the first read. Min 1, max 255. |
 | `largeobj.lfu-decay-minutes` | 1 | Yes | Minutes per one-point decay of the least-frequently-used (LFU) score used to rank DRAM cached copies and fds for dropping. 0 = no decay. Max 65535. |
 | `largeobj.max-cached-fds` | 16384 | Yes | Tiered: how many read fds to keep cached. 0..1048576; 0 caches nothing. The fd cache max entries is the smaller of this and the fd limit minus `2 x maxclients + 128`; a larger value is clamped with a warning. |
-| `largeobj.fd-reserve` | Lenient | No | Tiered: what happens when the open-file limit is below `2 x maxclients + 128` (module start plus the command reserve). `Lenient` loads with object-file fd placement and the fd cache off; `Strict` also needs `largeobj.max-cached-fds` to fit (`2 x maxclients + 128 + largeobj.max-cached-fds`): it refuses to load otherwise, rejects a `CONFIG SET largeobj.max-cached-fds` that does not fit, and aborts the server on a `CONFIG SET maxclients` that breaks the reserve or squeezes the cache. See `docs/OBJECT_FD_PLACEMENT_DESIGN.md`. |
+| `largeobj.fd-reserve` | Lenient | No | Tiered: what happens when the open-file limit is below `2 x maxclients + 128` (module start plus the command reserve). `Lenient` loads with object-file fd placement and the fd cache off; `Strict` also needs `largeobj.max-cached-fds` to fit (`2 x maxclients + 128 + largeobj.max-cached-fds`): it refuses to load otherwise, rejects a `CONFIG SET largeobj.max-cached-fds` that does not fit, and aborts the server on a `CONFIG SET maxclients` that breaks the reserve or squeezes the cache. See `design/OBJECT_FD_PLACEMENT_DESIGN.md`. |
 | `largeobj.smartlog-poll-secs` | 60 | No | Poll interval in seconds for the NVMe SMART health log (`largeobj_smartlog_*` INFO fields). 0 = disabled. Max 86400. |
 | `largeobj.worker-threads` | 8 | No | Worker threads for asynchronous I/O tasks. Min 1, max 32. |
 | `largeobj.direct-io` | yes | No | Use O_DIRECT for NVMe files. Disable for ASAN builds. |
