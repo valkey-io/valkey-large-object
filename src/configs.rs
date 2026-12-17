@@ -115,6 +115,10 @@ pub const MAX_MAX_CACHED_FDS: i64 = 1_048_576;
 pub const DEFAULT_WRITE_BACK_BACKLOG_SIZE: i64 = 1024 * 1024 * 1024; // 1 GiB
 pub const MIN_WRITE_BACK_BACKLOG_SIZE: i64 = 0;
 pub const MAX_WRITE_BACK_BACKLOG_SIZE: i64 = i64::MAX;
+// write-back-pause-ms
+pub const DEFAULT_WRITE_BACK_PAUSE_MS: i64 = 5_000;
+pub const MIN_WRITE_BACK_PAUSE_MS: i64 = 0;
+pub const MAX_WRITE_BACK_PAUSE_MS: i64 = 3_600_000;
 // scaling-grow-segments
 pub const DEFAULT_SCALING_GROW_SEGMENTS: i64 = 1;
 pub const MIN_SCALING_GROW_SEGMENTS: i64 = 1;
@@ -246,6 +250,11 @@ lazy_static::lazy_static! {
     /// the flushes: 1 GiB is about 35 ms at 250 Gbps of disk writes. 0 turns write-back off.
     /// Default: 1 GiB.
     pub static ref CFG_WRITE_BACK_BACKLOG_SIZE: AtomicI64 = AtomicI64::new(DEFAULT_WRITE_BACK_BACKLOG_SIZE);
+
+    /// How long write-back stays off after a SET finds the backlog full: SETs then arrive
+    /// faster than the disk writes them, and write-back only queues them behind the backlog.
+    /// 0 never turns it off. Default: 5000.
+    pub static ref CFG_WRITE_BACK_PAUSE_MS: AtomicI64 = AtomicI64::new(DEFAULT_WRITE_BACK_PAUSE_MS);
 
     /// Most DRAM segments one grow adds, built in parallel (fewer when the memory watermark
     /// or the RDMA registration limit allows fewer). One 1 GiB segment takes about 250 ms
@@ -422,6 +431,10 @@ pub fn bench_mode() -> bool {
 
 pub fn write_back_backlog_size() -> u64 {
     CFG_WRITE_BACK_BACKLOG_SIZE.load(std::sync::atomic::Ordering::Relaxed) as u64
+}
+
+pub fn write_back_pause_ms() -> u64 {
+    CFG_WRITE_BACK_PAUSE_MS.load(std::sync::atomic::Ordering::Relaxed) as u64
 }
 
 pub fn scaling_grow_segments() -> usize {

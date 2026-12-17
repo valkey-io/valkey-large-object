@@ -841,7 +841,7 @@ fn cmd_set_tiered(
     //
     // A SET that finds the backlog full means SETs arrive faster than the disk writes them.
     // Write-back then only queues SETs behind the backlog, so it turns off for
-    // WRITE_BACK_PAUSE_MS and every SET takes the staging path; it turns back on after that
+    // `write-back-pause-ms` and every SET takes the staging path; it turns back on after that
     // and trips again if the disk is still behind.
     let now = monotonic_ms();
     if !crate::durable_sets()
@@ -862,7 +862,9 @@ fn cmd_set_tiered(
                 );
                 return;
             }
-        } else if obj_len <= crate::write_back_backlog_size() && WRITE_BACK_SWITCH.trip(now) {
+        } else if obj_len <= crate::write_back_backlog_size()
+            && WRITE_BACK_SWITCH.trip(now, crate::write_back_pause_ms())
+        {
             // An object bigger than the whole cap never fits; that says nothing about the
             // disk, so only one that would fit an empty backlog trips the switch.
             info::WRITE_BACK_PAUSES.fetch_add(1, Ordering::Relaxed);
@@ -1127,11 +1129,6 @@ impl Drop for WriteBackBacklog {
     }
 }
 
-/// How long write-back stays off after a SET finds the backlog full. Draining a full 1 GiB
-/// backlog takes about 31 ms at 273 Gbps, well under 1% of this, so the drain stays out of
-/// the SET tail while the disk is saturated.
-const WRITE_BACK_PAUSE_MS: u64 = 5_000;
-
 static WRITE_BACK_SWITCH: WriteBackSwitch = WriteBackSwitch::new();
 
 /// Whether write-back is paused. INFO `write_back_paused`.
@@ -1162,12 +1159,15 @@ impl WriteBackSwitch {
         now < self.paused_until.load(Ordering::Relaxed)
     }
 
-    /// Pauses write-back for WRITE_BACK_PAUSE_MS from `now`. True if it was on, so racing
-    /// workers that hit the full backlog together count one pause.
-    fn trip(&self, now: u64) -> bool {
+    /// Pauses write-back for `pause_ms` from `now`. True if it was on, so racing workers
+    /// that hit the full backlog together count one pause; 0 never pauses.
+    fn trip(&self, now: u64, pause_ms: u64) -> bool {
+        if pause_ms == 0 {
+            return false;
+        }
         let prev = self
             .paused_until
-            .fetch_max(now + WRITE_BACK_PAUSE_MS, Ordering::Relaxed);
+            .fetch_max(now + pause_ms, Ordering::Relaxed);
         prev <= now
     }
 }
@@ -1516,24 +1516,33 @@ async fn serve_coalesced_waiter(
 mod tests {
     use super::*;
 
+    const PAUSE: u64 = 5_000;
+
     #[test]
     fn write_back_switch_pauses_then_resumes() {
         let switch = WriteBackSwitch::new();
         assert!(!switch.paused(0));
-        assert!(switch.trip(100));
+        assert!(switch.trip(100, PAUSE));
         assert!(switch.paused(100));
-        assert!(switch.paused(100 + WRITE_BACK_PAUSE_MS - 1));
-        assert!(!switch.paused(100 + WRITE_BACK_PAUSE_MS));
+        assert!(switch.paused(100 + PAUSE - 1));
+        assert!(!switch.paused(100 + PAUSE));
     }
 
     #[test]
     fn write_back_switch_counts_one_pause_per_trip() {
         let switch = WriteBackSwitch::new();
-        assert!(switch.trip(100));
+        assert!(switch.trip(100, PAUSE));
         // A second worker hitting the full backlog while paused does not count again.
-        assert!(!switch.trip(101));
-        assert!(switch.paused(101 + WRITE_BACK_PAUSE_MS - 1));
+        assert!(!switch.trip(101, PAUSE));
+        assert!(switch.paused(101 + PAUSE - 1));
         // Once the pause ends, the next trip counts.
-        assert!(switch.trip(200 + WRITE_BACK_PAUSE_MS));
+        assert!(switch.trip(200 + PAUSE, PAUSE));
+    }
+
+    #[test]
+    fn write_back_switch_with_zero_pause_never_pauses() {
+        let switch = WriteBackSwitch::new();
+        assert!(!switch.trip(100, 0));
+        assert!(!switch.paused(100));
     }
 }
