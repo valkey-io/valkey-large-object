@@ -280,10 +280,12 @@ fn delete_keys_by_scan(ctx: &Context, deadline: Instant) {
             }
             let (listed_keys, more) = listed_keys_in_next_bucket(ctx, &scan.cursor);
             for (name, oid) in listed_keys {
+                // In use by a forkless save: left for a later tick.
+                let Ok(key) = ctx.open_key_writable(&name) else {
+                    continue;
+                };
                 // Unlink fails only on a key not opened for writing (VM_UnlinkKey).
-                ctx.open_key_writable(&name)
-                    .unlink()
-                    .expect("a key opened for writing unlinks");
+                key.unlink().expect("a key opened for writing unlinks");
                 RECLAIM_LIST.set_state(oid, KeyState::Deleted);
                 EVICTED_KEYS_BY_SCAN.fetch_add(1, Ordering::Relaxed);
                 // Same keyspace event core fires for its own evictions.
@@ -312,7 +314,11 @@ fn delete_keys_by_name(ctx: &Context, deadline: Instant) {
             hint.db
         );
         let name = ValkeyString::create_from_slice(ctx.get_raw(), &hint.key);
-        let key = ctx.open_key_writable(&name);
+        // In use by a forkless save: left to the scan.
+        let Ok(key) = ctx.open_key_writable(&name) else {
+            RECLAIM_LIST.set_state(oid, KeyState::ByScan);
+            continue;
+        };
         // Gone, another type, or another object: the key moved on since the write (a
         // rename, overwrite or delete), so it is not the victim's. Left to the scan.
         let holds_victim = matches!(

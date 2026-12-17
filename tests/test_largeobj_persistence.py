@@ -110,12 +110,13 @@ class PersistenceHelpers:
         wait_for_true(lambda: client.info('persistence')['aof_rewrite_in_progress'] == 0
                       and client.info('persistence')['aof_rewrite_scheduled'] == 0)
 
-    def start_second_server(self, name):
+    def start_second_server(self, name, extra_args=None):
         """Another server with the module loaded, its own disk-dir. Returns (server, client, data_dir)."""
         data_dir = os.path.abspath(os.path.join(self.testdir, f'nvme-{name}'))
         args = {
             'enable-debug-command': 'yes',
             'loadmodule': f"{os.getenv('MODULE_PATH')} {self.get_module_args(data_dir, 'no')}",
+            **(extra_args or {}),
         }
         server_path = f"{os.path.dirname(os.path.realpath(__file__))}/build/binaries/{os.environ['SERVER_VERSION']}/valkey-server"
         server, client = self.create_server(testdir=self.testdir, server_path=server_path, args=args)
@@ -179,6 +180,18 @@ class TestPersistenceTiered(ValkeyLargeObjTestCaseBase, PersistenceHelpers):
             assert b'serializedlength' in client.execute_command('DEBUG', 'OBJECT', key)
         self.assert_intact(client, blobs)
         self.assert_consistent(self.server, client)
+
+    def test_forkless_bgsave_succeeds(self):
+        if not self.server.get_new_client().config_get('forkless-policy'):
+            pytest.skip('Server does not support forkless save')
+        server, client, data_dir = self.start_second_server('forkless', {
+            'forkless-infrastructure-enabled': 'yes', 'forkless-policy': 'prefer-forkless'})
+        blobs = self.populate(client)
+        client.execute_command('BGSAVE')
+        self.wait_for_bgsave(client)
+        assert client.info('persistence')['rdb_last_bgsave_type'] == 'forkless'
+        self.assert_intact(client, blobs)
+        self.assert_consistent(server, client, data_dir)
 
     @pytest.mark.parametrize('preamble', ['yes', 'no'])
     def test_aof_rewrite_succeeds_and_changes_nothing(self, preamble):

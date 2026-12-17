@@ -34,7 +34,9 @@
 
 use dma_libfabric_protocol::encode_hex;
 use valkey_module::configuration::ConfigurationFlags;
-use valkey_module::{valkey_module, Context, InfoContext, Status, ValkeyResult, ValkeyString};
+use valkey_module::{
+    raw, valkey_module, Context, InfoContext, ModuleOptions, Status, ValkeyResult, ValkeyString,
+};
 use valkey_module_macros::shutdown_event_handler;
 
 use tokio::runtime::Runtime;
@@ -123,6 +125,15 @@ fn initialize(ctx: &Context, _args: &[ValkeyString]) -> Status {
 
     // Record the main event-loop thread.
     IS_MAIN_THREAD.set(true);
+
+    // Forkless save exists from Valkey 9.2.
+    if let Ok(ver) = ctx.get_server_version() {
+        if (ver.major, ver.minor) >= (9, 2) {
+            ctx.set_module_options(ModuleOptions::from_bits_retain(
+                raw::VALKEYMODULE_OPTIONS_HANDLE_FORKLESS as _,
+            ));
+        }
+    }
 
     // Configs are already populated by the valkey_module! macro via module_args_as_configuration.
     let mode = operating_mode();

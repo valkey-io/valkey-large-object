@@ -236,7 +236,7 @@ fn commit_lo_value(
     lo_value: LoValue,
 ) -> Result<CommitOutcome, ValkeyError> {
     let key_str = valkey_module::ValkeyString::create_from_slice(ctx.get_raw(), key_name);
-    let key = ctx.open_key_writable(&key_str);
+    let key = ctx.open_key_writable(&key_str)?;
     // One lookup drives both the version guard and the create/update event.
     let event = match key.get_value::<LoValue>(&LO_TYPE) {
         Ok(Some(existing)) if existing.object_id > object_id => {
