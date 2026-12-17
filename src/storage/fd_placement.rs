@@ -1,5 +1,5 @@
 //! Object-file fd placement: keep the module's fds out of the fd numbers Valkey core
-//! serves clients on. Design and rules: `docs/OBJECT_FD_PLACEMENT_DESIGN.md`.
+//! serves clients on. Design and rules: `design/OBJECT_FD_PLACEMENT_DESIGN.md`.
 //!
 //! Valkey's event loop is an array indexed by fd number, sized `maxclients + 128`
 //! (`CONFIG_FDSET_INCR`). Those numbers are the core range; a client socket numbered

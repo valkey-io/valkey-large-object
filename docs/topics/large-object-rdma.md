@@ -186,10 +186,13 @@ For the full list, see the [module repository](https://github.com/valkey-io/valk
 | Error | Cause |
 |:------|:------|
 | `ERR RDMA provider unavailable on this instance` | The fabric did not start. |
-| `ERR rdma address must be 32 bytes`, `ERR rdma address is not a valid sockaddr` | The `BLOB.RDMA_HELLO` address does not agree with the fabric provider. |
+| `ERR rdma address must be 32 bytes`, `ERR rdma address is not a valid sockaddr`, `ERR rdma address must not be empty` | The `BLOB.RDMA_HELLO` address does not agree with the fabric provider. |
+| `ERR session create` | The fabric rejected the `BLOB.RDMA_HELLO` address. |
 | `ERR RDMA session already established` | A second `BLOB.RDMA_HELLO` on the same connection. |
 | `ERR no RDMA session (call BLOB.RDMA_HELLO first)` | `BLOB.RDMA_SET` or `BLOB.RDMA_GET` without a session. |
 | `ERR memory address args must be rkey, addr, len triples` | The region arguments are not a multiple of 3. |
+| `ERR invalid rkey`, `ERR invalid memory address`, `ERR invalid memory address len` | An `rkey`, `addr` or `len` is not an unsigned decimal integer, or a `len` is `0`. |
+| `ERR too many memory addresses (max 256)` | The command has more than 256 triples. |
 | `ERR client memory address length <sum> smaller than object length <obj_len>` | The regions are too small for the object. |
 | `ERR max object size exceeded` | `total-len` is larger than `largeobj.max-object-size`. |
 | `ERR CRC mismatch after transfer` | The checksum of the transferred bytes is not equal to the `CRC` value. Nothing is stored. |

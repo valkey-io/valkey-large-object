@@ -13,7 +13,7 @@
 //!   3. **Own the fd independently of `ObjectFile`** — reclaim drops the pool's ref to
 //!      reclaim a cold fd without disturbing in-flight readers that still hold one.
 //!
-//! Cap and reclaim (`docs/CACHE_POLICY_DESIGN.md` §4.8): with `max-cached-fds` set, a
+//! Cap and reclaim (`design/CACHE_POLICY_DESIGN.md` §4.8): with `max-cached-fds` set, a
 //! full pool reclaims the lowest-scoring fd. A reader still holding a reclaimed fd keeps
 //! it open until its read finishes.
 //!
