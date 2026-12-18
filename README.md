@@ -116,7 +116,7 @@ When adding new code: use EFA/NVMe freely in Rust identifiers, doc comments, and
 | `largeobj.scaling-poll-ms` | 2500 | Yes | Scaling cron poll interval in milliseconds. Min 1000, max 60000. |
 | `largeobj.scaling-expand-watermark` | 80 | Yes | Percent utilization to trigger proactive segment expansion. Min 50, max 95. |
 | `largeobj.scaling-shrink-watermark` | 90 | Yes | Percent of `maxmemory` above which the DRAM pool does not grow. Tiered: the pool also releases segments above it. Min 50, max 95. |
-| `largeobj.max-rdma-registered-bytes` | 380GB | Yes | With a fabric up: cap on segment bytes registered with EFA (DRAM pool plus disk staging). An expand past it is refused like a `maxmemory` one. 0 = no limit. |
+| `largeobj.max-rdma-registered-bytes` | 1100GB | Yes | With a fabric up: cap on segment bytes registered with EFA (DRAM pool plus disk staging). An expand past it is refused like a `maxmemory` one. 0 = no limit. Without transparent huge pages the cap is at most 380GB. |
 | `largeobj.reaper-poll-ms` | 25 | Yes | Scaling cron poll interval in milliseconds while evicted keys wait to be deleted. Min 10, max 60000. |
 | `largeobj.reaper-scan-budget-us` | 2000 | Yes | Microseconds per tick for deleting evicted keys; one uninterruptible event-loop stall, and over `largeobj.reaper-poll-ms` the share of a core reclaim gets. Min 100, max 100000. |
 | `largeobj.victim-sample-size` | 5 | Yes | Entries sampled per victim search (DRAM cache drop, fd close); the lowest LFU score goes. Key eviction does not sample: it is exact LRU. Min 1, max 64. |

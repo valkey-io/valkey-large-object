@@ -23,6 +23,29 @@ use talc::TalcCell;
 /// `Segment` provides cross-thread exclusion.
 pub type SegmentTalc = TalcCell<Manual>;
 
+/// Whether segments can get transparent huge pages: the host THP mode is `always` or
+/// `madvise`, and Valkey has not turned THP off for the process (`disable-thp`).
+pub fn huge_pages_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let read = |path: String| std::fs::read_to_string(path).unwrap_or_default();
+        let thp = "/sys/kernel/mm/transparent_hugepage";
+        let mut mode = read(format!("{thp}/enabled"));
+        // Newer kernels can override the top-level mode for the PMD (2 MiB) size.
+        let pmd_kb = read(format!("{thp}/hpage_pmd_size"))
+            .trim()
+            .parse::<u64>()
+            .unwrap_or(0)
+            / 1024;
+        let pmd_mode = read(format!("{thp}/hugepages-{pmd_kb}kB/enabled"));
+        if !pmd_mode.is_empty() && !pmd_mode.contains("[inherit]") {
+            mode = pmd_mode;
+        }
+        let process_disabled = unsafe { libc::prctl(libc::PR_GET_THP_DISABLE, 0, 0, 0, 0) } == 1;
+        (mode.contains("[always]") || mode.contains("[madvise]")) && !process_disabled
+    })
+}
+
 /// A contiguous registered memory region with an owned talc allocator.
 pub struct Segment {
     /// Base pointer (4KB-aligned, allocated via ValkeyAlloc).
@@ -71,6 +94,8 @@ impl Segment {
         let layout = Layout::from_size_align(size, 4096).expect("invalid segment layout");
         let base = unsafe { std::alloc::alloc_zeroed(layout) };
         assert!(!base.is_null(), "segment allocation failed (out of memory)");
+        // Before talc.claim touches the memory, so pages fault in as 2 MiB where THP allows.
+        unsafe { libc::madvise(base.cast(), size, libc::MADV_HUGEPAGE) };
 
         let talc = TalcCell::new(Manual);
         // Safety: memory was just allocated exclusively for this Segment; nothing

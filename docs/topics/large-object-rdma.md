@@ -167,7 +167,8 @@ For each transfer, the server picks two fabric services at random and uses the o
 At startup, the server log shows each service address as `largeobj: fabric service <i> rdma address <hex>`.
 
 All DRAM pool segments, and in `Tiered` mode all disk staging segments, are registered with the fabric when the module starts and when the pool expands.
-The `largeobj.max-rdma-registered-bytes` configuration (default 380GB) limits the total size of registered segments, so that the pool stays below the registration limit of the device.
+The `largeobj.max-rdma-registered-bytes` configuration (default 1100GB) limits the total size of registered segments, so that the pool stays below the registration limit of the device.
+The device can register about 384GB of 4KB pages, so when transparent huge pages are not available the limit is at most 380GB.
 The pool does not expand above this limit.
 The `dram_rdma_registered_segments` field in `INFO largeobj` shows the number of registered DRAM pool segments.
 
