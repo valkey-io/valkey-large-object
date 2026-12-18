@@ -2164,21 +2164,6 @@ class TestTieredWriteBackSet(ValkeyLargeObjTestCaseBase):
         wait_for_equal(lambda: client.info('largeobj_dram')['largeobj_dram_objects'], base)
         assert client.execute_command('BLOB.TCP_GET', 'wb_unread') == payload
 
-    def test_object_bigger_than_the_cap_does_not_pause_write_back(self):
-        client = self.server.get_new_client()
-        client.execute_command('CONFIG', 'SET', 'largeobj.write-back-backlog-size', '16384')
-        try:
-            payload = position_pattern(64 * 1024, 'C')
-            assert client.execute_command('BLOB.TCP_SET', 'wb_cap', payload) == b'OK'
-            metrics = client.info('largeobj_error_metrics')
-            assert metrics['largeobj_write_back_sets'] == 0
-            assert metrics['largeobj_write_back_pauses'] == 0
-            assert metrics['largeobj_write_back_paused'] == 0
-            assert client.execute_command('BLOB.TCP_GET', 'wb_cap') == payload
-        finally:
-            client.execute_command('CONFIG', 'SET', 'largeobj.write-back-backlog-size',
-                                   str(1024 ** 3))
-
     def test_many_sets_all_read_back(self):
         client = self.server.get_new_client()
         payloads = {f'wb_{i}': position_pattern(32 * 1024, chr(ord('a') + i % 26))
@@ -2188,6 +2173,57 @@ class TestTieredWriteBackSet(ValkeyLargeObjTestCaseBase):
         wait_for_true(lambda: len(self.dat_files()) == 40)
         for key, payload in payloads.items():
             assert client.execute_command('BLOB.TCP_GET', key) == payload
+
+
+class TestTieredWriteBackBacklogCap(ValkeyLargeObjTestCaseBase):
+    """write-back-backlog-size of one 32 KiB object: a write-back SET waits for the one
+    before it to be written, and a bigger object takes the staging path."""
+
+    def get_module_args(self, data_dir, direct_io):
+        self.data_dir = data_dir
+        return (
+            f"operating-mode Tiered"
+            f" disk-dir {data_dir}"
+            f" disk-staging-size 4194304"
+            f" segment-size 4194304"
+            f" max-promote-size 1048576"
+            f" max-object-size 3145728"
+            f" durable-sets no"
+            f" write-back-backlog-size 32768"
+            f" direct-io no"
+            f" chunk-size 4096"
+            f" fabric-provider Emulated"
+        )
+
+    def metrics(self, client):
+        return client.info('largeobj_error_metrics')
+
+    def dat_files(self):
+        return glob.glob(os.path.join(self.data_dir, '*', '*.dat'))
+
+    def test_sets_wait_for_room_and_all_read_back(self):
+        client = self.server.get_new_client()
+        payloads = {f'cap_{i}': position_pattern(32 * 1024, chr(ord('a') + i % 26))
+                    for i in range(40)}
+        for key, payload in payloads.items():
+            assert client.execute_command('BLOB.TCP_SET', key, payload) == b'OK'
+        # All 40 were acked from DRAM: none was turned away for want of room.
+        assert self.metrics(client)['largeobj_write_back_sets'] == 40
+        wait_for_true(lambda: len(self.dat_files()) == 40)
+        wait_for_equal(lambda: self.metrics(client)['largeobj_write_back_backlog_bytes'], 0)
+        for key, payload in payloads.items():
+            assert client.execute_command('BLOB.TCP_GET', key) == payload
+
+    def test_object_bigger_than_the_cap_takes_the_staging_path(self):
+        client = self.server.get_new_client()
+        payload = position_pattern(64 * 1024, 'C')
+        assert client.execute_command('BLOB.TCP_SET', 'cap_big', payload) == b'OK'
+        metrics = self.metrics(client)
+        assert metrics['largeobj_write_back_sets'] == 0
+        assert metrics['largeobj_write_back_waits'] == 0
+        # Acked after the file is written.
+        assert len(self.dat_files()) == 1
+        assert client.execute_command('BLOB.TCP_GET', 'cap_big') == payload
 
 
 class TestTieredDurableSetsDefault(ValkeyLargeObjTestCaseBase):

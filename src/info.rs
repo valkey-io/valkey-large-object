@@ -16,8 +16,8 @@ pub static DISK_READ_ERRORS: AtomicU64 = AtomicU64::new(0);
 pub static DISK_WRITE_ERRORS: AtomicU64 = AtomicU64::new(0);
 /// SETs acked from the DRAM cache before their file was written (`durable-sets no`).
 pub static WRITE_BACK_SETS: AtomicU64 = AtomicU64::new(0);
-/// Times write-back turned off because a SET found the backlog full.
-pub static WRITE_BACK_PAUSES: AtomicU64 = AtomicU64::new(0);
+/// Write-back SETs that waited for room in the backlog.
+pub static WRITE_BACK_WAITS: AtomicU64 = AtomicU64::new(0);
 pub static RDMA_READ_ERRORS: AtomicU64 = AtomicU64::new(0);
 pub static RDMA_WRITE_ERRORS: AtomicU64 = AtomicU64::new(0);
 pub static DRAM_POOL_EXHAUSTED: AtomicU64 = AtomicU64::new(0);
@@ -425,12 +425,8 @@ fn error_metrics_section(ctx: &InfoContext) -> ValkeyResult<()> {
             crate::engine::write_back_backlog_bytes() as i64,
         )?
         .field(
-            "write_back_pauses",
-            WRITE_BACK_PAUSES.load(Ordering::Relaxed) as i64,
-        )?
-        .field(
-            "write_back_paused",
-            crate::engine::write_back_paused() as i64,
+            "write_back_waits",
+            WRITE_BACK_WAITS.load(Ordering::Relaxed) as i64,
         )?
         .field(
             "set_value_failures",

@@ -835,24 +835,21 @@ fn cmd_set_tiered(
     object_id: ObjectId,
     old_oid: Option<ObjectId>,
 ) {
-    // Write-back: ack from the DRAM cache and write the file in the background. A SET that
-    // does not fit, or finds the DRAM pool full, growing, or mid-rebuild, takes the
-    // staging path below like any other.
-    //
-    // A SET that finds the backlog full, after the backlog has stayed over half the cap for
-    // `write-back-pause-after-ms`, means SETs arrive faster than the disk writes them.
-    // Write-back then only queues SETs behind the backlog, so it turns off for
-    // `write-back-pause-ms` and every SET takes the staging path; it turns back on after that
-    // and trips again if the disk is still behind. A shorter spell over half is a dip in disk
-    // throughput (gp3 drops about 20% for a few seconds), which the backlog absorbs.
-    let now = monotonic_ms();
+    // Write-back: ack from the DRAM cache and write the file in the background. A SET waits,
+    // in arrival order, for room in the backlog of acked-but-unwritten bytes
+    // (`write-back-backlog-size`). When SETs arrive faster than the disk writes them, each
+    // then waits about as long as a durable SET, instead of some acking at once and the rest
+    // taking the staging path behind the whole backlog. A SET bigger than the cap, or that
+    // finds the DRAM pool full, growing, or mid-rebuild, takes the staging path.
     if !crate::durable_sets()
         && obj_len <= crate::max_promote_size()
-        && !WRITE_BACK_SWITCH.paused(now)
+        && obj_len <= crate::write_back_backlog_size()
+        && obj_len <= u64::from(u32::MAX)
     {
-        if let Some(backlog) = WriteBackBacklog::reserve(obj_len) {
-            if let Some(buffers) = storage::get_dram_pool().alloc_without_waiting(obj_len) {
-                cmd_set_write_back(
+        crate::runtime_handle().spawn(async move {
+            let backlog = WriteBackBacklog::acquire(obj_len).await;
+            match storage::get_dram_pool().alloc_without_waiting(obj_len) {
+                Some(buffers) => cmd_set_write_back(
                     key_name,
                     obj_len,
                     data_source,
@@ -861,21 +858,41 @@ fn cmd_set_tiered(
                     old_oid,
                     buffers,
                     backlog,
-                );
-                return;
+                ),
+                None => {
+                    drop(backlog);
+                    cmd_set_staging(
+                        key_name,
+                        obj_len,
+                        data_source,
+                        thread_ctx,
+                        object_id,
+                        old_oid,
+                    );
+                }
             }
-        } else if obj_len <= crate::write_back_backlog_size()
-            && WRITE_BACK_SWITCH.trip(
-                now,
-                crate::write_back_pause_ms(),
-                crate::write_back_pause_after_ms(),
-            )
-        {
-            // An object bigger than the whole cap never fits; that says nothing about the
-            // disk, so only one that would fit an empty backlog trips the switch.
-            info::WRITE_BACK_PAUSES.fetch_add(1, Ordering::Relaxed);
-        }
+        });
+        return;
     }
+    cmd_set_staging(
+        key_name,
+        obj_len,
+        data_source,
+        thread_ctx,
+        object_id,
+        old_oid,
+    );
+}
+
+/// A Tiered SET through the NVMe staging buffers: acked once its file is written.
+fn cmd_set_staging(
+    key_name: Vec<u8>,
+    obj_len: u64,
+    data_source: DataSource,
+    thread_ctx: BlockedRequest,
+    object_id: ObjectId,
+    old_oid: Option<ObjectId>,
+) {
     let max_buffers = crate::max_buffers_per_op();
     let min_buffers = crate::min_buffers_per_op();
     let nvme_pool = storage::get_nvme_pool();
@@ -1106,94 +1123,43 @@ fn cmd_set_write_back(
     });
 }
 
-/// Bytes of write-back SETs whose file is not written yet. INFO `write_back_backlog_bytes`.
-static WRITE_BACK_BACKLOG: AtomicU64 = AtomicU64::new(0);
-
-pub fn write_back_backlog_bytes() -> u64 {
-    WRITE_BACK_BACKLOG.load(Ordering::Relaxed)
+/// Room left in the write-back backlog, in bytes. tokio's semaphore is fair: SETs get room
+/// in the order they asked.
+fn backlog_room() -> &'static tokio::sync::Semaphore {
+    static ROOM: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    ROOM.get_or_init(|| tokio::sync::Semaphore::new(backlog_cap()))
 }
 
-/// One write-back SET's share of the backlog, released when its flush ends. The backlog is
-/// capped at `write-back-backlog-size`: past it a SET takes the staging path.
-struct WriteBackBacklog(u64);
+fn backlog_cap() -> usize {
+    (crate::write_back_backlog_size() as usize).min(tokio::sync::Semaphore::MAX_PERMITS)
+}
+
+/// Bytes of write-back SETs whose file is not written yet. INFO `write_back_backlog_bytes`.
+pub fn write_back_backlog_bytes() -> u64 {
+    (backlog_cap() - backlog_room().available_permits()) as u64
+}
+
+/// One write-back SET's share of the backlog, released when its flush ends.
+struct WriteBackBacklog {
+    _room: tokio::sync::SemaphorePermit<'static>,
+}
 
 impl WriteBackBacklog {
-    fn reserve(bytes: u64) -> Option<Self> {
-        let cap = crate::write_back_backlog_size();
-        WRITE_BACK_BACKLOG
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-                (cur + bytes <= cap).then_some(cur + bytes)
-            })
-            .ok()
-            .map(|prev| {
-                WRITE_BACK_SWITCH.note_backlog(monotonic_ms(), prev + bytes, cap);
-                Self(bytes)
-            })
-    }
-}
-
-impl Drop for WriteBackBacklog {
-    fn drop(&mut self) {
-        let prev = WRITE_BACK_BACKLOG.fetch_sub(self.0, Ordering::Relaxed);
-        WRITE_BACK_SWITCH.note_backlog(
-            monotonic_ms(),
-            prev - self.0,
-            crate::write_back_backlog_size(),
-        );
-    }
-}
-
-static WRITE_BACK_SWITCH: WriteBackSwitch = WriteBackSwitch::new();
-
-/// Whether write-back is paused. INFO `write_back_paused`.
-pub fn write_back_paused() -> bool {
-    WRITE_BACK_SWITCH.paused(monotonic_ms())
-}
-
-/// Milliseconds since the first call, from a monotonic clock.
-fn monotonic_ms() -> u64 {
-    static START: std::sync::LazyLock<std::time::Instant> =
-        std::sync::LazyLock::new(std::time::Instant::now);
-    START.elapsed().as_millis() as u64
-}
-
-/// Turns write-back off until a deadline. Times are `monotonic_ms` values.
-struct WriteBackSwitch {
-    paused_until: AtomicU64,
-    /// Last time the backlog was at or under half the cap.
-    under_half_at: AtomicU64,
-}
-
-impl WriteBackSwitch {
-    const fn new() -> Self {
-        Self {
-            paused_until: AtomicU64::new(0),
-            under_half_at: AtomicU64::new(0),
-        }
-    }
-
-    fn note_backlog(&self, now: u64, backlog: u64, cap: u64) {
-        if backlog <= cap / 2 {
-            self.under_half_at.store(now, Ordering::Relaxed);
-        }
-    }
-
-    fn paused(&self, now: u64) -> bool {
-        now < self.paused_until.load(Ordering::Relaxed)
-    }
-
-    /// Pauses write-back for `pause_ms` from `now` if the backlog has been over half the cap
-    /// for `after_ms`. True if it was on, so racing workers that hit the full backlog together
-    /// count one pause; a `pause_ms` of 0 never pauses.
-    fn trip(&self, now: u64, pause_ms: u64, after_ms: u64) -> bool {
-        let under_half_at = self.under_half_at.load(Ordering::Relaxed);
-        if pause_ms == 0 || now.saturating_sub(under_half_at) < after_ms {
-            return false;
-        }
-        let prev = self
-            .paused_until
-            .fetch_max(now + pause_ms, Ordering::Relaxed);
-        prev <= now
+    /// Waits for `bytes` of room. The caller checked that `bytes` fits an empty backlog and
+    /// a u32, which is what the semaphore counts in.
+    async fn acquire(bytes: u64) -> Self {
+        let room = backlog_room();
+        let n = u32::try_from(bytes).expect("largeobj: write-back SET over u32::MAX bytes");
+        let permit = match room.try_acquire_many(n) {
+            Ok(permit) => permit,
+            Err(_) => {
+                info::WRITE_BACK_WAITS.fetch_add(1, Ordering::Relaxed);
+                room.acquire_many(n)
+                    .await
+                    .expect("largeobj: write-back backlog semaphore closed")
+            }
+        };
+        Self { _room: permit }
     }
 }
 
@@ -1534,69 +1500,5 @@ async fn serve_coalesced_waiter(
             // DISK_READ_ERRORS (the leader already counted the real failure).
             thread_ctx.reply(Err(ValkeyError::Str(errors::ERR_DISK_READ)));
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const PAUSE: u64 = 5_000;
-    const AFTER: u64 = 2_000;
-    const CAP: u64 = 1_000;
-
-    /// A switch whose backlog was last under half the cap at time 0.
-    fn switch() -> WriteBackSwitch {
-        let switch = WriteBackSwitch::new();
-        switch.note_backlog(0, CAP / 2, CAP);
-        switch
-    }
-
-    #[test]
-    fn write_back_switch_pauses_then_resumes() {
-        let switch = switch();
-        assert!(!switch.paused(AFTER));
-        assert!(switch.trip(AFTER, PAUSE, AFTER));
-        assert!(switch.paused(AFTER));
-        assert!(switch.paused(AFTER + PAUSE - 1));
-        assert!(!switch.paused(AFTER + PAUSE));
-    }
-
-    #[test]
-    fn write_back_switch_counts_one_pause_per_trip() {
-        let switch = switch();
-        assert!(switch.trip(AFTER, PAUSE, AFTER));
-        // A second worker hitting the full backlog while paused does not count again.
-        assert!(!switch.trip(AFTER + 1, PAUSE, AFTER));
-        assert!(switch.paused(AFTER + 1 + PAUSE - 1));
-        // Once the pause ends, the next trip counts.
-        assert!(switch.trip(AFTER + 100 + PAUSE, PAUSE, AFTER));
-    }
-
-    #[test]
-    fn write_back_switch_with_zero_pause_never_pauses() {
-        let switch = switch();
-        assert!(!switch.trip(AFTER, 0, AFTER));
-        assert!(!switch.paused(AFTER));
-    }
-
-    #[test]
-    fn write_back_switch_ignores_a_short_spell_over_half() {
-        let switch = switch();
-        // Full backlog, but it was under half the cap less than AFTER ago: a dip, not saturation.
-        assert!(!switch.trip(AFTER - 1, PAUSE, AFTER));
-        assert!(!switch.paused(AFTER - 1));
-        // It drains under half, then fills again: the clock restarts.
-        switch.note_backlog(AFTER + 500, CAP / 4, CAP);
-        assert!(!switch.trip(2 * AFTER, PAUSE, AFTER));
-        assert!(switch.trip(2 * AFTER + 500, PAUSE, AFTER));
-    }
-
-    #[test]
-    fn write_back_switch_keeps_the_clock_while_over_half() {
-        let switch = switch();
-        // A backlog over half does not move the clock.
-        switch.note_backlog(AFTER / 2, CAP / 2 + 1, CAP);
-        assert!(switch.trip(AFTER, PAUSE, AFTER));
     }
 }
