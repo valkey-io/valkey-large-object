@@ -28,8 +28,19 @@ pub type SegmentTalc = TalcCell<Manual>;
 pub fn huge_pages_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
-        let mode = std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled")
-            .unwrap_or_default();
+        let read = |path: String| std::fs::read_to_string(path).unwrap_or_default();
+        let thp = "/sys/kernel/mm/transparent_hugepage";
+        let mut mode = read(format!("{thp}/enabled"));
+        // Newer kernels can override the top-level mode for the PMD (2 MiB) size.
+        let pmd_kb = read(format!("{thp}/hpage_pmd_size"))
+            .trim()
+            .parse::<u64>()
+            .unwrap_or(0)
+            / 1024;
+        let pmd_mode = read(format!("{thp}/hugepages-{pmd_kb}kB/enabled"));
+        if !pmd_mode.is_empty() && !pmd_mode.contains("[inherit]") {
+            mode = pmd_mode;
+        }
         let process_disabled = unsafe { libc::prctl(libc::PR_GET_THP_DISABLE, 0, 0, 0, 0) } == 1;
         (mode.contains("[always]") || mode.contains("[madvise]")) && !process_disabled
     })
