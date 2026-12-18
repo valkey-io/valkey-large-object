@@ -321,6 +321,8 @@ valkey_module! {
              ConfigurationFlags::MEMORY, None, None],
             ["write-back-pause-ms", &*CFG_WRITE_BACK_PAUSE_MS, DEFAULT_WRITE_BACK_PAUSE_MS, MIN_WRITE_BACK_PAUSE_MS, MAX_WRITE_BACK_PAUSE_MS,
              ConfigurationFlags::DEFAULT, None, None],
+            ["write-back-pause-after-ms", &*CFG_WRITE_BACK_PAUSE_AFTER_MS, DEFAULT_WRITE_BACK_PAUSE_AFTER_MS, MIN_WRITE_BACK_PAUSE_AFTER_MS, MAX_WRITE_BACK_PAUSE_AFTER_MS,
+             ConfigurationFlags::DEFAULT, None, None],
             ["scaling-grow-segments", &*CFG_SCALING_GROW_SEGMENTS, DEFAULT_SCALING_GROW_SEGMENTS, MIN_SCALING_GROW_SEGMENTS, MAX_SCALING_GROW_SEGMENTS,
              ConfigurationFlags::DEFAULT, None, None],
             ["scaling-expand-watermark", &*CFG_SCALING_EXPAND_WATERMARK, DEFAULT_SCALING_EXPAND_WATERMARK, MIN_SCALING_EXPAND_WATERMARK, MAX_SCALING_EXPAND_WATERMARK,

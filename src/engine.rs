@@ -839,10 +839,12 @@ fn cmd_set_tiered(
     // does not fit, or finds the DRAM pool full, growing, or mid-rebuild, takes the
     // staging path below like any other.
     //
-    // A SET that finds the backlog full means SETs arrive faster than the disk writes them.
+    // A SET that finds the backlog full, after the backlog has stayed over half the cap for
+    // `write-back-pause-after-ms`, means SETs arrive faster than the disk writes them.
     // Write-back then only queues SETs behind the backlog, so it turns off for
     // `write-back-pause-ms` and every SET takes the staging path; it turns back on after that
-    // and trips again if the disk is still behind.
+    // and trips again if the disk is still behind. A shorter spell over half is a dip in disk
+    // throughput (gp3 drops about 20% for a few seconds), which the backlog absorbs.
     let now = monotonic_ms();
     if !crate::durable_sets()
         && obj_len <= crate::max_promote_size()
@@ -863,7 +865,11 @@ fn cmd_set_tiered(
                 return;
             }
         } else if obj_len <= crate::write_back_backlog_size()
-            && WRITE_BACK_SWITCH.trip(now, crate::write_back_pause_ms())
+            && WRITE_BACK_SWITCH.trip(
+                now,
+                crate::write_back_pause_ms(),
+                crate::write_back_pause_after_ms(),
+            )
         {
             // An object bigger than the whole cap never fits; that says nothing about the
             // disk, so only one that would fit an empty backlog trips the switch.
@@ -1119,13 +1125,21 @@ impl WriteBackBacklog {
                 (cur + bytes <= cap).then_some(cur + bytes)
             })
             .ok()
-            .map(|_| Self(bytes))
+            .map(|prev| {
+                WRITE_BACK_SWITCH.note_backlog(monotonic_ms(), prev + bytes, cap);
+                Self(bytes)
+            })
     }
 }
 
 impl Drop for WriteBackBacklog {
     fn drop(&mut self) {
-        WRITE_BACK_BACKLOG.fetch_sub(self.0, Ordering::Relaxed);
+        let prev = WRITE_BACK_BACKLOG.fetch_sub(self.0, Ordering::Relaxed);
+        WRITE_BACK_SWITCH.note_backlog(
+            monotonic_ms(),
+            prev - self.0,
+            crate::write_back_backlog_size(),
+        );
     }
 }
 
@@ -1146,12 +1160,21 @@ fn monotonic_ms() -> u64 {
 /// Turns write-back off until a deadline. Times are `monotonic_ms` values.
 struct WriteBackSwitch {
     paused_until: AtomicU64,
+    /// Last time the backlog was at or under half the cap.
+    under_half_at: AtomicU64,
 }
 
 impl WriteBackSwitch {
     const fn new() -> Self {
         Self {
             paused_until: AtomicU64::new(0),
+            under_half_at: AtomicU64::new(0),
+        }
+    }
+
+    fn note_backlog(&self, now: u64, backlog: u64, cap: u64) {
+        if backlog <= cap / 2 {
+            self.under_half_at.store(now, Ordering::Relaxed);
         }
     }
 
@@ -1159,10 +1182,12 @@ impl WriteBackSwitch {
         now < self.paused_until.load(Ordering::Relaxed)
     }
 
-    /// Pauses write-back for `pause_ms` from `now`. True if it was on, so racing workers
-    /// that hit the full backlog together count one pause; 0 never pauses.
-    fn trip(&self, now: u64, pause_ms: u64) -> bool {
-        if pause_ms == 0 {
+    /// Pauses write-back for `pause_ms` from `now` if the backlog has been over half the cap
+    /// for `after_ms`. True if it was on, so racing workers that hit the full backlog together
+    /// count one pause; a `pause_ms` of 0 never pauses.
+    fn trip(&self, now: u64, pause_ms: u64, after_ms: u64) -> bool {
+        let under_half_at = self.under_half_at.load(Ordering::Relaxed);
+        if pause_ms == 0 || now.saturating_sub(under_half_at) < after_ms {
             return false;
         }
         let prev = self
@@ -1517,32 +1542,61 @@ mod tests {
     use super::*;
 
     const PAUSE: u64 = 5_000;
+    const AFTER: u64 = 2_000;
+    const CAP: u64 = 1_000;
+
+    /// A switch whose backlog was last under half the cap at time 0.
+    fn switch() -> WriteBackSwitch {
+        let switch = WriteBackSwitch::new();
+        switch.note_backlog(0, CAP / 2, CAP);
+        switch
+    }
 
     #[test]
     fn write_back_switch_pauses_then_resumes() {
-        let switch = WriteBackSwitch::new();
-        assert!(!switch.paused(0));
-        assert!(switch.trip(100, PAUSE));
-        assert!(switch.paused(100));
-        assert!(switch.paused(100 + PAUSE - 1));
-        assert!(!switch.paused(100 + PAUSE));
+        let switch = switch();
+        assert!(!switch.paused(AFTER));
+        assert!(switch.trip(AFTER, PAUSE, AFTER));
+        assert!(switch.paused(AFTER));
+        assert!(switch.paused(AFTER + PAUSE - 1));
+        assert!(!switch.paused(AFTER + PAUSE));
     }
 
     #[test]
     fn write_back_switch_counts_one_pause_per_trip() {
-        let switch = WriteBackSwitch::new();
-        assert!(switch.trip(100, PAUSE));
+        let switch = switch();
+        assert!(switch.trip(AFTER, PAUSE, AFTER));
         // A second worker hitting the full backlog while paused does not count again.
-        assert!(!switch.trip(101, PAUSE));
-        assert!(switch.paused(101 + PAUSE - 1));
+        assert!(!switch.trip(AFTER + 1, PAUSE, AFTER));
+        assert!(switch.paused(AFTER + 1 + PAUSE - 1));
         // Once the pause ends, the next trip counts.
-        assert!(switch.trip(200 + PAUSE, PAUSE));
+        assert!(switch.trip(AFTER + 100 + PAUSE, PAUSE, AFTER));
     }
 
     #[test]
     fn write_back_switch_with_zero_pause_never_pauses() {
-        let switch = WriteBackSwitch::new();
-        assert!(!switch.trip(100, 0));
-        assert!(!switch.paused(100));
+        let switch = switch();
+        assert!(!switch.trip(AFTER, 0, AFTER));
+        assert!(!switch.paused(AFTER));
+    }
+
+    #[test]
+    fn write_back_switch_ignores_a_short_spell_over_half() {
+        let switch = switch();
+        // Full backlog, but it was under half the cap less than AFTER ago: a dip, not saturation.
+        assert!(!switch.trip(AFTER - 1, PAUSE, AFTER));
+        assert!(!switch.paused(AFTER - 1));
+        // It drains under half, then fills again: the clock restarts.
+        switch.note_backlog(AFTER + 500, CAP / 4, CAP);
+        assert!(!switch.trip(2 * AFTER, PAUSE, AFTER));
+        assert!(switch.trip(2 * AFTER + 500, PAUSE, AFTER));
+    }
+
+    #[test]
+    fn write_back_switch_keeps_the_clock_while_over_half() {
+        let switch = switch();
+        // A backlog over half does not move the clock.
+        switch.note_backlog(AFTER / 2, CAP / 2 + 1, CAP);
+        assert!(switch.trip(AFTER, PAUSE, AFTER));
     }
 }
