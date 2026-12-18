@@ -69,7 +69,7 @@ For the full list, see the [module repository](https://github.com/valkey-io/valk
 | `largeobj.fabric-provider` | enum | `EfaDirect` | `EfaDirect`, `Emulated` | No | libfabric provider for RDMA. `EfaDirect`: EFA hardware (see [Providers](large-object-rdma.md#providers)). `Emulated`: libfabric over TCP sockets, for development and tests only. |
 | `largeobj.fabric-interfaces` | string | `""` | - | No | Comma-separated list of fabric domains to use. Empty uses all domains that the provider finds. |
 | `largeobj.fabric-crc-pool-threads` | integer | `2` | 1 to 1024 | No | Number of threads that calculate checksums for `BLOB.RDMA_SET` transfers. |
-| `largeobj.max-rdma-registered-bytes` | memory | `380gb` | 0 to 2^63-1 | Yes | Maximum bytes of DRAM pool and disk staging segments that are registered with the fabric. The pool does not expand above this value. `0` is unlimited. No effect when the fabric is not available. |
+| `largeobj.max-rdma-registered-bytes` | memory | `1100gb` | 0 to 2^63-1 | Yes | Maximum bytes of DRAM pool and disk staging segments that are registered with the fabric. The pool does not expand above this value. `0` is unlimited. Without transparent huge pages the limit is at most 380gb. No effect when the fabric is not available. |
 | `largeobj.enabled` | bool | `yes` | `yes`, `no` | Yes | `no` rejects all large object commands with `DISABLED largeobj module is disabled`. Stored keys stay, and core commands such as `DEL` still work on them. |
 
 ## Cross-configuration rules

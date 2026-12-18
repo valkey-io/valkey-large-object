@@ -222,7 +222,8 @@ fn initialize(ctx: &Context, _args: &[ValkeyString]) -> Status {
     MODULE_INITIALIZED.store(true, std::sync::atomic::Ordering::Relaxed);
 
     ctx.log_notice(&format!(
-        "largeobj: initialized {storage_summary}, fabric services: {fabric_services}"
+        "largeobj: initialized {storage_summary}, fabric services: {fabric_services}, huge pages: {}",
+        storage::segment::huge_pages_enabled()
     ));
 
     // Start the scaling cron (both modes — handles expand and shrink based on mode).

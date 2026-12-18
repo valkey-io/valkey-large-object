@@ -137,7 +137,7 @@ pub const DEFAULT_MAX_OBJECT_SIZE: i64 = 512 * 1024 * 1024; // 512 MiB
 pub const MIN_MAX_OBJECT_SIZE: i64 = 1;
 pub const MAX_MAX_OBJECT_SIZE: i64 = i64::MAX;
 // max-rdma-registered-bytes
-pub const DEFAULT_MAX_RDMA_REGISTERED_BYTES: i64 = 380 * 1024 * 1024 * 1024; // 380 GiB
+pub const DEFAULT_MAX_RDMA_REGISTERED_BYTES: i64 = 1100 * 1024 * 1024 * 1024; // 1100 GiB
 pub const MIN_MAX_RDMA_REGISTERED_BYTES: i64 = 0; // no limit
 pub const MAX_MAX_RDMA_REGISTERED_BYTES: i64 = i64::MAX;
 // fabric-max-in-flight
@@ -287,7 +287,7 @@ lazy_static::lazy_static! {
     pub static ref CFG_FABRIC_CRC_POOL_THREADS: AtomicI64 = AtomicI64::new(DEFAULT_FABRIC_CRC_POOL_THREADS);
 
     /// Cap on segment bytes EFA-registered (DRAM pool + staging), kept under the EFA
-    /// device's registration limit. 0 = no limit. Default: 380 GiB.
+    /// device's registration limit. 0 = no limit. Default: 1100 GiB.
     pub static ref CFG_MAX_RDMA_REGISTERED_BYTES: AtomicI64 = AtomicI64::new(DEFAULT_MAX_RDMA_REGISTERED_BYTES);
 
     // ─── Test Hooks ──────────────────────────────────────────────────────

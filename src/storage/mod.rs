@@ -283,11 +283,21 @@ pub fn init(
     ))
 }
 
+/// EFA registers about 384 GiB of 4 KiB pages, so without huge pages the cap is at most this.
+const SMALL_PAGE_RDMA_REGISTERED_BYTES: u64 = 380 * 1024 * 1024 * 1024;
+
 /// Whether EFA-registering `extra_bytes` more would exceed `max-rdma-registered-bytes`.
-/// False without a fabric (TCP-only registers nothing) or with the limit at 0.
+/// False without a fabric (TCP-only registers nothing). Without huge pages the limit is
+/// at most 380 GiB, even when the config is 0 or larger.
 pub fn would_exceed_rdma_limit(extra_bytes: u64) -> bool {
-    let limit = crate::max_rdma_registered_bytes();
-    if limit == 0 || crate::transport::fabric::fabric().is_none() {
+    if crate::transport::fabric::fabric().is_none() {
+        return false;
+    }
+    let mut limit = crate::max_rdma_registered_bytes();
+    if !segment::huge_pages_enabled() && (limit == 0 || limit > SMALL_PAGE_RDMA_REGISTERED_BYTES) {
+        limit = SMALL_PAGE_RDMA_REGISTERED_BYTES;
+    }
+    if limit == 0 {
         return false;
     }
     let segments = DRAM_POOL.get().map_or(0, DRAMPool::rdma_registered_count)

@@ -423,5 +423,5 @@ The full list, with ranges and validation, is in [`src/configs.rs`](../src/confi
 | `largeobj.fabric-provider` | `EfaDirect` | No | `EfaDirect` or `Emulated`. See [RDMA overview](#rdma-overview). |
 | `largeobj.fabric-interfaces` | `""` | No | Comma-separated fabric domains (network devices as libfabric names them, for example `lo`). Empty uses all domains that the provider finds. |
 | `largeobj.fabric-crc-pool-threads` | `2` | No | Threads that calculate checksums for `BLOB.RDMA_SET`. |
-| `largeobj.max-rdma-registered-bytes` | 380GB | Yes | Maximum bytes of segments registered with the fabric. When a fabric is up, the DRAM pool does not grow past it, as with `maxmemory`. `0` is unlimited. |
+| `largeobj.max-rdma-registered-bytes` | 1100GB | Yes | Maximum bytes of segments registered with the fabric. When a fabric is up, the DRAM pool does not grow past it, as with `maxmemory`. `0` is unlimited. Without transparent huge pages the cap is at most 380GB. |
 | `largeobj.enabled` | `yes` | Yes | `no` rejects all `BLOB.*` commands. Keys stay. |

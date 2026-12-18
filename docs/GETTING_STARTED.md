@@ -125,7 +125,7 @@ valkey-server --port 6379 \
 The DRAM limit is the core Valkey `maxmemory` setting.
 Each pool has at most 16384 segments, so the DRAM pool does not grow past 16384 x `largeobj.segment-size` (1TB with 64MB segments), also when `maxmemory` is larger.
 With `allkeys-lru`, as in the examples, a write evicts the least recently used large objects when the module is full, and does not fail with `OOM` (see [Eviction](#eviction)).
-When a fabric is up, `largeobj.max-rdma-registered-bytes` (default 380GB) also limits the DRAM pool.
+When a fabric is up, `largeobj.max-rdma-registered-bytes` (default 1100GB) also limits the DRAM pool.
 
 ### Tiered mode
 
