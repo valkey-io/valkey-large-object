@@ -1275,6 +1275,7 @@ class TestLargeObjTieredReclaimOneSegment(ValkeyLargeObjTestCaseBase):
             f" bench-mode no"
             f" direct-io no"
             f" fabric-provider Emulated"
+            f" scaling-grow-segments 1"
         )
 
     def _promote(self, client, key, payload):
