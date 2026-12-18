@@ -152,6 +152,7 @@ class TestDramReactiveExpand(ValkeyLargeObjTestCaseBase):
             f" direct-io no"
             f" fabric-provider Emulated"
             f" fabric-interfaces lo"
+            f" scaling-grow-segments 1"
         )
 
     def start_target(self, *flags):
@@ -449,7 +450,8 @@ class TestTieredExpand(ValkeyLargeObjTestCaseBase):
 
     def get_module_args(self, data_dir, direct_io):
         # Expand watermark 95: no proactive expand, only the promotion's own.
-        return TIERED_ARGS.format(data_dir=data_dir) + " scaling-expand-watermark 95"
+        return (TIERED_ARGS.format(data_dir=data_dir) + " scaling-expand-watermark 95"
+                + " scaling-grow-segments 1")
 
     def test_tiered_expand_on_promotion(self):
         """Promoting an object that fits no segment expands the pool."""
@@ -502,7 +504,8 @@ class TestTieredShrink(ValkeyLargeObjTestCaseBase):
     def get_module_args(self, data_dir, direct_io):
         # Expand watermark 95: one segment per cached object and no empty
         # segment the shrink could pick instead.
-        return TIERED_ARGS.format(data_dir=data_dir) + " scaling-expand-watermark 95"
+        return (TIERED_ARGS.format(data_dir=data_dir) + " scaling-expand-watermark 95"
+                + " scaling-grow-segments 1")
 
     def _write_and_promote(self, client):
         for key, payload in self.PAYLOADS.items():
@@ -1281,6 +1284,7 @@ class TestTieredRebuildWaitsForPromotion(ValkeyLargeObjTestCaseBase):
     def get_module_args(self, data_dir, direct_io):
         return (TIERED_ARGS.format(data_dir=data_dir)
                 + " scaling-expand-watermark 95"
+                + " scaling-grow-segments 1"
                 + f" test-pause-during-promotion-ms {PROMOTION_PAUSE_SECS * 1000}")
 
     def _start_promotion(self, key):

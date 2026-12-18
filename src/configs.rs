@@ -112,7 +112,7 @@ pub const DEFAULT_MAX_CACHED_FDS: i64 = 16_384;
 pub const MIN_MAX_CACHED_FDS: i64 = 0;
 pub const MAX_MAX_CACHED_FDS: i64 = 1_048_576;
 // scaling-grow-segments
-pub const DEFAULT_SCALING_GROW_SEGMENTS: i64 = 1;
+pub const DEFAULT_SCALING_GROW_SEGMENTS: i64 = 4;
 pub const MIN_SCALING_GROW_SEGMENTS: i64 = 1;
 pub const MAX_SCALING_GROW_SEGMENTS: i64 = 64;
 // scaling-expand-watermark
@@ -240,7 +240,7 @@ lazy_static::lazy_static! {
     /// Most DRAM segments one grow adds, built in parallel (fewer when the memory watermark
     /// or the RDMA registration limit allows fewer). One 1 GiB segment takes about 250 ms
     /// to zero and EFA-register, so growing one at a time adds about 4 GiB/s, less than a
-    /// GET or SET load that fills the pool can need. Default: 1.
+    /// GET or SET load that fills the pool can need. Default: 4.
     pub static ref CFG_SCALING_GROW_SEGMENTS: AtomicI64 = AtomicI64::new(DEFAULT_SCALING_GROW_SEGMENTS);
 
     /// Proactive expand watermark (0.0–1.0). When DRAMPool utilization exceeds this
