@@ -112,7 +112,7 @@ pub const DEFAULT_MAX_CACHED_FDS: i64 = 16_384;
 pub const MIN_MAX_CACHED_FDS: i64 = 0;
 pub const MAX_MAX_CACHED_FDS: i64 = 1_048_576;
 // write-back-backlog-size
-pub const DEFAULT_WRITE_BACK_BACKLOG_SIZE: i64 = 1024 * 1024 * 1024; // 1 GiB
+pub const DEFAULT_WRITE_BACK_BACKLOG_SIZE: i64 = 256 * 1024 * 1024; // 256 MiB
 pub const MIN_WRITE_BACK_BACKLOG_SIZE: i64 = 0;
 pub const MAX_WRITE_BACK_BACKLOG_SIZE: i64 = i64::MAX;
 // scaling-grow-segments
@@ -244,7 +244,8 @@ lazy_static::lazy_static! {
     /// `durable-sets no`: most bytes of acked SETs whose file is not written yet, so the most
     /// a crash can lose. A SET that would go past it waits, in arrival order, until flushes
     /// make room. A SET bigger than it takes the staging path; 0 turns write-back off.
-    /// Default: 1 GiB.
+    /// More than the disk needs in flight only lengthens the wait: on io2, 1 GiB raised
+    /// write latency from about 4 to 28 ms with no throughput gained. Default: 256 MiB.
     pub static ref CFG_WRITE_BACK_BACKLOG_SIZE: AtomicI64 = AtomicI64::new(DEFAULT_WRITE_BACK_BACKLOG_SIZE);
 
     /// Most DRAM segments one grow adds, built in parallel (fewer when the memory watermark
