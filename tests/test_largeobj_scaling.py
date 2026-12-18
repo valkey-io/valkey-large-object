@@ -316,7 +316,7 @@ class TestDramServerMaxMemoryCap(ValkeyLargeObjTestCaseBase):
     """Dram mode: expansion is gated by the SERVER maxmemory watermark.
 
     There is no module-local DRAM budget — the pool grows on demand and the
-    only ceiling is Valkey's own `maxmemory` (via would_cross_memory_watermark).
+    only ceiling is Valkey's own `maxmemory` (via used_memory_ratio).
     """
 
     def get_module_args(self, data_dir, direct_io):

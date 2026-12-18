@@ -43,7 +43,6 @@ pub fn scaling_cron(ctx: &Context) {
 
     // 3. Proactive expand: grow before the pool fills so promotions don't
     //    stall on segment creation + EFA registration on the hot path.
-    pool.recheck_growth();
     let util = pool.utilization_ratio();
     let expanding = util > expand_watermark && pool.grow_in_background();
     if expanding {
@@ -60,7 +59,7 @@ pub fn scaling_cron(ctx: &Context) {
     // returns its buffer to the segment. Dram has no shrink (see `may_shrink`), so a
     // Dram pool keeps its segments and evicted objects leave holes.
     //
-    // Shrink is SERVER-scoped (crate::server_memory), not module-scoped: we give
+    // Shrink is SERVER-scoped (crate::used_memory_ratio), not module-scoped: we give
     // DRAM back only under Valkey-wide pressure, so the module's own pool pressure
     // (which drives expand) must not trigger shrink.
     //
@@ -76,13 +75,12 @@ pub fn scaling_cron(ctx: &Context) {
         rearm_scaling_cron(ctx, next_poll_ms());
         return;
     }
-    let (used, maxmemory) = crate::server_memory(ctx);
-    if maxmemory == 0 {
+    let ratio = crate::used_memory_ratio();
+    if ratio == 0.0 {
         // No server-wide maxmemory configured — no shrink pressure signal exists.
         rearm_scaling_cron(ctx, next_poll_ms());
         return;
     }
-    let ratio = used as f64 / maxmemory as f64;
     // Only Tiered shrinks: it drops cached copies and deletes no key. Dram has no
     // shrink: releasing a segment would delete its keys whatever the policy says,
     // so evicted objects leave holes for later writes.

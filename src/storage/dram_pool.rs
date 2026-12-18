@@ -121,10 +121,6 @@ pub struct DRAMPool {
     /// True while a grow runs. Only one runs at a time: the RDMA registration limit counts
     /// published segments only, so two concurrent grows could each pass it and together exceed it.
     expanding: AtomicBool,
-    /// Tiered: set when `may_expand` refused a grow, so later callers skip it until the
-    /// scaling cron clears it. `may_expand` reads the server's memory through INFO, too costly for every
-    /// SET or promotion that finds a full pool.
-    grow_refused: AtomicBool,
     /// Admission filter and cache stats. `Some` in Tiered mode, `None` in Dram
     /// mode where the DRAMPool is the data, not a cache.
     pub cache: Option<TieredCache>,
@@ -139,7 +135,6 @@ impl DRAMPool {
             alloc_wait_count: AtomicU64::new(0),
             shrink_count: AtomicU64::new(0),
             expanding: AtomicBool::new(false),
-            grow_refused: AtomicBool::new(false),
             cache,
         }
     }
@@ -594,24 +589,29 @@ impl DRAMPool {
         self.pool.release_all_releasable();
     }
 
-    /// Whether the pool may take another segment. Needs `ctx` (reads server memory), so the
-    /// caller holds the server lock.
-    fn may_expand(&self, ctx: &valkey_module::Context, segments: usize) -> bool {
-        let bytes = (segments * self.pool.segment_size) as u64;
-        // Server-wide OOM guard: never grow into memory the shrink path would
-        // immediately reclaim. No-op when the server has no maxmemory configured.
-        // Past the EFA registration limit fi_mr_reg fails, which is fatal.
-        !(crate::would_cross_memory_watermark(ctx, bytes)
-            || super::would_exceed_rdma_limit(bytes)
-            || self.pool.segment_counts().0 + segments > super::MAX_SEGMENTS)
-    }
-
-    /// The most segments, up to `scaling-grow-segments`, that one grow may add now. 0 if none.
+    /// How many segments, up to `scaling-grow-segments`, one grow may add now. 0 if none.
+    /// Never grows into memory the shrink path would take back at once, so the segments must
+    /// fit under the shrink watermark of `maxmemory` (no ceiling without `maxmemory`). Past the
+    /// EFA registration limit fi_mr_reg fails, which is fatal. Needs `ctx` with the server
+    /// lock held: it reads core's memory ratio.
     fn grow_size(&self, ctx: &valkey_module::Context) -> usize {
-        (1..=crate::scaling_grow_segments())
-            .rev()
-            .find(|&n| self.may_expand(ctx, n))
-            .unwrap_or(0)
+        let segment_size = self.pool.segment_size as u64;
+        let live = self.pool.segment_counts().0;
+        let mut n = crate::scaling_grow_segments().min(super::MAX_SEGMENTS.saturating_sub(live));
+        let ratio = crate::used_memory_ratio();
+        if ratio > 0.0 {
+            let headroom = crate::scaling_shrink_watermark() - ratio;
+            if headroom <= 0.0 {
+                // The common case while the pool is full: no INFO.
+                return 0;
+            }
+            let fit = (headroom * crate::maxmemory(ctx) as f64) as u64 / segment_size;
+            n = n.min(fit as usize);
+        }
+        while n > 0 && super::would_exceed_rdma_limit(n as u64 * segment_size) {
+            n -= 1;
+        }
+        n
     }
 
     /// Build, register and publish one segment, then clear the `expanding` flag the caller set.
@@ -642,11 +642,11 @@ impl DRAMPool {
                 .collect()
         });
         for segment in segments {
-            // `may_expand` checked `MAX_SEGMENTS` for all `n`, only one expand runs at a time,
+            // `grow_size` checked `MAX_SEGMENTS` for `n`, only one expand runs at a time,
             // and nothing else adds segments, so the pool cannot have filled up since.
             self.pool
                 .publish(segment)
-                .expect("add_segments: the pool is at MAX_SEGMENTS, which may_expand ruled out");
+                .expect("add_segments: the pool is at MAX_SEGMENTS, which grow_size ruled out");
             self.expand_count.fetch_add(1, Ordering::Relaxed);
         }
         // Rebuild the DRAM ring's fixed-buffer table so the new segments join the
@@ -657,8 +657,8 @@ impl DRAMPool {
         self.pool.notify_space_available();
     }
 
-    /// Grow the pool by one segment in the background and return at once, gated by the
-    /// server-wide `maxmemory` (via `would_cross_memory_watermark`). When the server has no
+    /// Grow the pool in the background and return at once, by as many segments as
+    /// `grow_size` allows under the server-wide `maxmemory`. When the server has no
     /// `maxmemory` configured (0), there is no ceiling and the pool grows on demand — the
     /// same unbounded behavior as core Valkey with `maxmemory 0`.
     ///
@@ -668,17 +668,9 @@ impl DRAMPool {
         // Join the expand that is running. Only an expand that really runs ever sets the
         // flag, so a caller that sees it set can wait for the wake that ends it.
         if !self.expanding.load(Ordering::Acquire) {
-            if self.grow_refused.load(Ordering::Relaxed) {
-                return false;
-            }
-            // grow_size reads server memory: off the main thread that needs the server lock.
+            // grow_size reads core's memory ratio: off the main thread that needs the server lock.
             let segments = super::nvme::with_server_lock(|ctx| self.grow_size(ctx));
             if segments == 0 {
-                // Tiered only: its callers fall back to NVMe or staging, so a refusal up to
-                // a tick old costs nothing. A Dram SET fails instead, so it checks every time.
-                if self.cache.is_some() {
-                    self.grow_refused.store(true, Ordering::Relaxed);
-                }
                 return false;
             }
             // Lost the race to another caller: that one runs the expand, this one joins it.
@@ -691,18 +683,12 @@ impl DRAMPool {
         true
     }
 
-    /// Let the next caller of `grow_in_background` check `may_expand` again. The scaling cron
-    /// calls it every tick, so a refused grow is re-checked at most once a tick.
-    pub fn recheck_growth(&self) {
-        self.grow_refused.store(false, Ordering::Relaxed);
-    }
-
     /// Grow the pool by one segment on the caller's thread: the last resort for a caller that
     /// cannot wait (COPY). The caller stalls for the whole registration. Returns
     /// false, without growing, if the pool may not expand or an expand is already running (not
     /// waited for). Counted in `alloc_wait_count`.
     fn grow_inline(&self, ctx: &valkey_module::Context) -> bool {
-        if !self.may_expand(ctx, 1) || self.expanding.swap(true, Ordering::AcqRel) {
+        if self.grow_size(ctx) == 0 || self.expanding.swap(true, Ordering::AcqRel) {
             return false;
         }
         // This caller stalls for the whole expand.
