@@ -28,6 +28,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::task::Poll;
 
+use rand::RngExt;
+
 use super::cache_policy::{
     now_minutes, sample_victim, OIDIndexedSet, TieredCache, RECLAIM_MAX_SEGMENTS,
     RECLAIM_MAX_VICTIMS,
@@ -101,6 +103,52 @@ impl ObjectMaps {
         })?;
         let oid = ids.swap_remove_index(victim)?;
         Some((oid, self.all.remove(&oid)?))
+    }
+
+    /// The segment of the lowest-scoring unpinned object among `samples` drawn from the
+    /// whole pool, over segments `eligible` accepts. A draw picks a random segment that
+    /// holds objects, then a random object in it. When the eligible segments hold no more
+    /// than `samples` objects, all of them are checked (exact), as in `sample_victim`.
+    fn coldest_segment(
+        &self,
+        samples: usize,
+        now_min: u16,
+        decay_minutes: u64,
+        eligible: impl Fn(usize) -> bool,
+    ) -> Option<usize> {
+        let segs: Vec<usize> = (0..self.by_segment.len())
+            .filter(|&s| !self.by_segment[s].is_empty() && eligible(s))
+            .collect();
+        let score = |oid: &ObjectId| {
+            let ctx = self.all.get(oid)?;
+            (Arc::strong_count(ctx) == 1).then(|| ctx.stats.decayed_counter(now_min, decay_minutes))
+        };
+        let mut best: Option<(usize, u8)> = None;
+        let mut consider = |seg: usize, oid: &ObjectId| {
+            if let Some(sc) = score(oid) {
+                if best.is_none_or(|(_, b)| sc < b) {
+                    best = Some((seg, sc));
+                }
+            }
+        };
+        let total: usize = segs.iter().map(|&s| self.by_segment[s].len()).sum();
+        if total <= samples {
+            for &seg in &segs {
+                self.by_segment[seg]
+                    .iter()
+                    .for_each(|oid| consider(seg, oid));
+            }
+        } else {
+            let mut rng = rand::rng();
+            for _ in 0..samples {
+                let seg = segs[rng.random_range(0..segs.len())];
+                let ids = &self.by_segment[seg];
+                if let Some(oid) = ids.get_index(rng.random_range(0..ids.len())) {
+                    consider(seg, oid);
+                }
+            }
+        }
+        best.map(|(seg, _)| seg)
     }
 }
 
@@ -472,9 +520,14 @@ impl DRAMPool {
 
     // ─── Reclaim ─────────────────────────────────────────────────────────────
 
-    /// Tiered: allocate `obj_len` in one of the `RECLAIM_MAX_SEGMENTS` least-loaded
-    /// segments, demoting cold cached copies from each in turn if needed. None if it
-    /// cannot be made to fit.
+    /// Tiered: allocate `obj_len` in one segment, demoting cold cached copies there if
+    /// needed. The first target is the segment holding the coldest sampled object; then the
+    /// `RECLAIM_MAX_SEGMENTS` least-loaded segments, for when every sample is pinned or the
+    /// freed bytes do not fit the object. None if it cannot be made to fit.
+    ///
+    /// Least-loaded alone breaks ties by slot, and in a full pool of equal-size objects
+    /// every segment ties: every allocation went to slot 0, recycling the few objects there
+    /// while the rest of the pool kept data nobody read.
     ///
     /// TODO: hold the SegmentPool state lock from `segment_shortfalls` through
     /// `alloc_exact_in` so a concurrent alloc cannot take the freed space. Needs
@@ -482,7 +535,14 @@ impl DRAMPool {
     /// `ObjectContext::drop` uses, and a fix for the lock order (shrink frees
     /// buffers while holding `objects`, so today the order is objects -> state).
     fn make_room_for(&self, obj_len: usize) -> Option<Vec<SegmentBuffer>> {
-        for (seg, short) in self.pool.segment_shortfalls(obj_len, RECLAIM_MAX_SEGMENTS) {
+        let coldest = self.coldest_segment();
+        let first = coldest.and_then(|seg| Some((seg, self.pool.shortfall_in(seg, obj_len)?)));
+        let rest = self
+            .pool
+            .segment_shortfalls(obj_len, RECLAIM_MAX_SEGMENTS)
+            .into_iter()
+            .filter(|&(seg, _)| Some(seg) != coldest);
+        for (seg, short) in first.into_iter().chain(rest) {
             // short == 0: the bytes fit but talc overhead blocked the alloc, so
             // free at least one victim.
             let Some(victims) = self.reclaim_in(seg, short.max(1)) else {
@@ -496,6 +556,20 @@ impl DRAMPool {
             }
         }
         None
+    }
+
+    /// `ObjectMaps::coldest_segment` over the segments that are not draining.
+    fn coldest_segment(&self) -> Option<usize> {
+        let objects = self
+            .objects
+            .read()
+            .expect("DRAMPool.objects lock unavailable");
+        objects.coldest_segment(
+            crate::victim_sample_size(),
+            now_minutes(),
+            crate::lfu_decay_minutes(),
+            |seg| !self.pool.is_segment_draining(seg as u16),
+        )
     }
 
     /// Demote the lowest-scoring unpinned objects in segment `seg` until their bytes
