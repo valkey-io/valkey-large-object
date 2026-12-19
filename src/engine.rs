@@ -840,7 +840,10 @@ fn cmd_set_tiered(
     // ack early, so it, a SET over max-promote-size, and one that finds the DRAM pool
     // full, growing, or mid-rebuild take the staging path (`write_back_staging_sets`).
     if !crate::durable_sets() {
-        if obj_len <= crate::max_promote_size() && obj_len <= crate::write_back_backlog_size() {
+        if obj_len <= crate::max_promote_size()
+            && obj_len <= crate::write_back_backlog_size()
+            && obj_len <= u64::from(u32::MAX)
+        {
             if let Some(buffers) = storage::get_dram_pool().alloc_without_waiting(obj_len) {
                 cmd_set_write_back(
                     key_name,
@@ -955,14 +958,14 @@ fn cmd_set_staging(
 /// - If the object fits in `write-back-backlog-size` with the other acked-but-unwritten
 ///   bytes, the client is acked before the write and the bytes count in the backlog
 ///   until it lands (`write_back_sets`).
-/// - Otherwise the write starts anyway, and the client is acked when the bytes fit (as
-///   earlier writes land; `write_back_sets`) or when its own write lands
-///   (`write_back_acks_on_write`), whichever comes first.
+/// - Otherwise the write starts anyway, and the client is acked when its bytes get room
+///   (in arrival order, as earlier writes land; `write_back_sets`) or when its own write
+///   lands (`write_back_acks_on_write`), whichever comes first.
 ///
-/// So acked-but-unwritten bytes never pass the limit, no SET waits behind another (a
-/// small SET that fits takes room before a big one that does not), the disk always has
-/// every received object to write, and a SET is never acked later than its own write. Once written, the DRAM copy is dropped
-/// unless a GET read it.
+/// So acked-but-unwritten bytes never pass the limit, waiting SETs get room fairly, a SET
+/// queued behind a bigger one waits at most for its own write, the disk always has every
+/// received object to write, and a SET is never acked later than its own write. Once
+/// written, the DRAM copy is dropped unless a GET read it.
 ///
 /// Until the write lands the object is unevictable: the task holds the `ObjectContext`
 /// (the DRAM evictor takes only objects the map alone holds) and the file's
@@ -1171,53 +1174,51 @@ fn cmd_set_write_back(
     });
 }
 
+/// Room left in the write-back backlog, in bytes: `write-back-backlog-size` less the
+/// bytes of SETs acked before their file was written. tokio's semaphore is fair: SETs
+/// waiting for room get it in the order they asked.
+fn backlog_room() -> &'static tokio::sync::Semaphore {
+    static ROOM: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    ROOM.get_or_init(|| tokio::sync::Semaphore::new(backlog_cap()))
+}
+
+fn backlog_cap() -> usize {
+    (crate::write_back_backlog_size() as usize).min(tokio::sync::Semaphore::MAX_PERMITS)
+}
+
 /// Bytes of SETs acked before their file was written, and not written yet.
 /// INFO `write_back_backlog_bytes`; never more than `write-back-backlog-size`.
-static BACKLOG_BYTES: AtomicU64 = AtomicU64::new(0);
-
 pub fn write_back_backlog_bytes() -> u64 {
-    BACKLOG_BYTES.load(Ordering::Relaxed)
+    (backlog_cap() - backlog_room().available_permits()) as u64
 }
 
 /// One early-acked SET's bytes in the backlog, released when its write ends.
-struct WriteBackBacklog(u64);
-
-impl WriteBackBacklog {
-    /// Counts `bytes` in the backlog if they fit under `write-back-backlog-size`; `None`
-    /// if they do not. Never waits.
-    fn try_reserve(bytes: u64) -> Option<Self> {
-        let cap = crate::write_back_backlog_size();
-        BACKLOG_BYTES
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-                (cur + bytes <= cap).then_some(cur + bytes)
-            })
-            .ok()
-            .map(|_| Self(bytes))
-    }
-
-    /// Counts `bytes` in the backlog once they fit. Retried each time room is freed, by
-    /// every waiter, so a small SET that fits is not held behind a big one that does not.
-    async fn reserve_when_room(bytes: u64) -> Self {
-        loop {
-            // Registered before the check, so a release between the two still wakes us.
-            let freed = ROOM_FREED.notified();
-            tokio::pin!(freed);
-            freed.as_mut().enable();
-            if let Some(reserved) = Self::try_reserve(bytes) {
-                return reserved;
-            }
-            freed.await;
-        }
-    }
+struct WriteBackBacklog {
+    _room: tokio::sync::SemaphorePermit<'static>,
 }
 
-/// Wakes the SETs waiting in `reserve_when_room` when backlog bytes are released.
-static ROOM_FREED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+impl WriteBackBacklog {
+    /// Takes `bytes` of room if it is free now; `None` if not. Never waits. The caller
+    /// checked that `bytes` fits an empty backlog and a u32, which the semaphore counts in.
+    fn try_reserve(bytes: u64) -> Option<Self> {
+        backlog_room()
+            .try_acquire_many(Self::permits(bytes))
+            .ok()
+            .map(|room| Self { _room: room })
+    }
 
-impl Drop for WriteBackBacklog {
-    fn drop(&mut self) {
-        BACKLOG_BYTES.fetch_sub(self.0, Ordering::Relaxed);
-        ROOM_FREED.notify_waiters();
+    /// Takes `bytes` of room once it frees, in arrival order. The caller races this against
+    /// the SET's own write, so a SET queued behind a bigger one acks when its write lands.
+    async fn reserve_when_room(bytes: u64) -> Self {
+        let room = backlog_room()
+            .acquire_many(Self::permits(bytes))
+            .await
+            .expect("largeobj: write-back backlog semaphore closed");
+        Self { _room: room }
+    }
+
+    fn permits(bytes: u64) -> u32 {
+        u32::try_from(bytes).expect("largeobj: write-back SET over u32::MAX bytes")
     }
 }
 
