@@ -2235,8 +2235,8 @@ class TestTieredWriteBackSet(ValkeyLargeObjTestCaseBase):
 
 
 class TestTieredWriteBackBacklogCap(ValkeyLargeObjTestCaseBase):
-    """write-back-backlog-size of one 32 KiB object: a write-back SET waits for the one
-    before it to be written, and a bigger object takes the staging path."""
+    """write-back-backlog-size of one 32 KiB object: a SET that finds it full is still
+    written from DRAM and acked once written, and a bigger object takes the staging path."""
 
     def get_module_args(self, data_dir, direct_io):
         self.data_dir = data_dir
@@ -2260,14 +2260,19 @@ class TestTieredWriteBackBacklogCap(ValkeyLargeObjTestCaseBase):
     def dat_files(self):
         return glob.glob(os.path.join(self.data_dir, '*', '*.dat'))
 
-    def test_sets_wait_for_room_and_all_read_back(self):
+    def test_full_backlog_acks_on_write_and_all_read_back(self):
         client = self.server.get_new_client()
         payloads = {f'cap_{i}': position_pattern(32 * 1024, chr(ord('a') + i % 26))
                     for i in range(40)}
+        # One pipeline: the 40 SETs run at once, so most find the backlog holding another.
+        pipe = client.pipeline(transaction=False)
         for key, payload in payloads.items():
-            assert client.execute_command('BLOB.TCP_SET', key, payload) == b'OK'
-        # All 40 were acked from DRAM: none was turned away for want of room.
-        assert self.metrics(client)['largeobj_write_back_sets'] == 40
+            pipe.execute_command('BLOB.TCP_SET', key, payload)
+        assert pipe.execute() == [b'OK'] * 40
+        metrics = self.metrics(client)
+        # Every SET went through DRAM, acked early or on its write; none took staging.
+        assert metrics['largeobj_write_back_sets'] + metrics['largeobj_write_back_acks_on_write'] == 40
+        assert metrics['largeobj_write_back_staging_sets'] == 0
         wait_for_true(lambda: len(self.dat_files()) == 40)
         wait_for_equal(lambda: self.metrics(client)['largeobj_write_back_backlog_bytes'], 0)
         for key, payload in payloads.items():
@@ -2279,7 +2284,8 @@ class TestTieredWriteBackBacklogCap(ValkeyLargeObjTestCaseBase):
         assert client.execute_command('BLOB.TCP_SET', 'cap_big', payload) == b'OK'
         metrics = self.metrics(client)
         assert metrics['largeobj_write_back_sets'] == 0
-        assert metrics['largeobj_write_back_waits'] == 0
+        assert metrics['largeobj_write_back_acks_on_write'] == 0
+        assert metrics['largeobj_write_back_staging_sets'] == 1
         # Acked after the file is written.
         assert len(self.dat_files()) == 1
         assert client.execute_command('BLOB.TCP_GET', 'cap_big') == payload

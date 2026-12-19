@@ -835,29 +835,26 @@ fn cmd_set_tiered(
     object_id: ObjectId,
     old_oid: Option<ObjectId>,
 ) {
-    // Write-back: ack from the DRAM cache and write the file in the background. Once its
-    // bytes are in DRAM, a SET waits, in arrival order, for room in the backlog of
-    // acked-but-unwritten bytes (`write-back-backlog-size`) before it acks. When SETs arrive
-    // faster than the disk writes them, each then waits about as long as a durable SET. A
-    // SET bigger than the cap, or that finds the DRAM pool full, growing, or mid-rebuild,
-    // takes the staging path.
-    if !crate::durable_sets()
-        && obj_len <= crate::max_promote_size()
-        && obj_len <= crate::write_back_backlog_size()
-        && obj_len <= u64::from(u32::MAX)
-    {
-        if let Some(buffers) = storage::get_dram_pool().alloc_without_waiting(obj_len) {
-            cmd_set_write_back(
-                key_name,
-                obj_len,
-                data_source,
-                thread_ctx,
-                object_id,
-                old_oid,
-                buffers,
-            );
-            return;
+    // Write-back: write the file from the DRAM cache, acking before the write when the
+    // backlog has room (`cmd_set_write_back`). A SET bigger than the backlog could never
+    // ack early, so it, a SET over max-promote-size, and one that finds the DRAM pool
+    // full, growing, or mid-rebuild take the staging path (`write_back_staging_sets`).
+    if !crate::durable_sets() {
+        if obj_len <= crate::max_promote_size() && obj_len <= crate::write_back_backlog_size() {
+            if let Some(buffers) = storage::get_dram_pool().alloc_without_waiting(obj_len) {
+                cmd_set_write_back(
+                    key_name,
+                    obj_len,
+                    data_source,
+                    thread_ctx,
+                    object_id,
+                    old_oid,
+                    buffers,
+                );
+                return;
+            }
         }
+        info::WRITE_BACK_STAGING_SETS.fetch_add(1, Ordering::Relaxed);
     }
     cmd_set_staging(
         key_name,
@@ -949,20 +946,30 @@ fn cmd_set_staging(
     }
 }
 
-/// Tiered SET acked from the DRAM cache (`durable-sets no`). The bytes land in DRAM
+/// Tiered SET through the DRAM cache (`durable-sets no`). The bytes land in DRAM
 /// buffers, the disk is charged and the file opened (so ENOSPC and open errors still
-/// fail the SET before the ack), the key commits, the client is acked, and only then the
-/// file is written from the DRAM buffers. Its bytes count in the write-back backlog until
-/// then. Once written, its DRAM copy is dropped unless a GET read it.
+/// fail the SET before any ack), the key commits, and the file is written from the DRAM
+/// buffers at once. Nothing waits for room: the write limit decides only WHEN the client
+/// is acked.
+///
+/// - If the object fits in `write-back-backlog-size` with the other acked-but-unwritten
+///   bytes, the client is acked before the write and the bytes count in the backlog
+///   until it lands (`write_back_sets`).
+/// - Otherwise the client is acked when the write lands, as a durable SET is
+///   (`write_back_acks_on_write`).
+///
+/// So acked-but-unwritten bytes never pass the limit, no SET waits behind another, and a
+/// SET is never acked later than its own write. Once written, the DRAM copy is dropped
+/// unless a GET read it.
 ///
 /// Until the write lands the object is unevictable: the task holds the `ObjectContext`
 /// (the DRAM evictor takes only objects the map alone holds) and the file's
-/// `UnevictableOID` (the disk evictor skips it). The write takes a `promotion_guard`, but
-/// only after the ack: the ack must not depend on it, since a pending rebuild of the DRAM
-/// ring waits for every guard holder, and a write queued behind the disk holds its guard
-/// for seconds. If the write fails after the ack, the key
+/// `UnevictableOID` (the disk evictor skips it). The write takes a `promotion_guard`
+/// after the early ack: that ack must not depend on it, since a pending rebuild of the
+/// DRAM ring waits for every guard holder. If the write fails after an early ack, the key
 /// is abandoned: it reads as missing and the reaper deletes it. A crash before the write
-/// lands loses the object the same way, by definition of this mode.
+/// lands loses the object the same way, by definition of this mode. If it fails before a
+/// late ack, the key is abandoned the same way and the client gets the write error.
 #[allow(clippy::too_many_arguments)]
 fn cmd_set_write_back(
     key_name: Vec<u8>,
@@ -1000,9 +1007,6 @@ fn cmd_set_write_back(
             );
             return;
         }
-        // Room in the backlog, held until the flush ends. Taken only now that the bytes are
-        // in DRAM: a SET still arriving over the network has nothing for the disk to write.
-        let _backlog = WriteBackBacklog::acquire(obj_len).await;
         // Charge the disk and open the file before the ack, as the staging path does.
         let mut chunk_iter = ChunkIterator::new(obj_len, chunk_size, obj_ctx.buffers.len(), None);
         let disk_len = storage::object_disk_len(&mut chunk_iter);
@@ -1061,13 +1065,24 @@ fn cmd_set_write_back(
                 return;
             }
         }
-        info::WRITE_BACK_SETS.fetch_add(1, Ordering::Relaxed);
-        thread_ctx.reply(VALKEY_OK);
         let db = thread_ctx.db as u32;
-        // Unblock the client now: the write below is off its latency.
-        drop(thread_ctx);
+        // Ack now if the bytes fit in the backlog; then the write below is off the
+        // client's latency. Otherwise keep the client until the write lands.
+        let backlog = WriteBackBacklog::try_reserve(obj_len);
+        let late_ack = match backlog {
+            Some(_) => {
+                info::WRITE_BACK_SETS.fetch_add(1, Ordering::Relaxed);
+                thread_ctx.reply(VALKEY_OK);
+                drop(thread_ctx);
+                None
+            }
+            None => {
+                info::WRITE_BACK_ACKS_ON_WRITE.fetch_add(1, Ordering::Relaxed);
+                Some(thread_ctx)
+            }
+        };
 
-        // The ack never waited on the DRAM ring, so a pending iovec-table rebuild must
+        // An early ack never waited on the DRAM ring, so a pending iovec-table rebuild must
         // not turn this SET away. Only the file write needs the ring: wait out the rebuild.
         let _rebuild_guard = loop {
             if let Some(guard) = storage::uring::promotion_guard() {
@@ -1095,13 +1110,29 @@ fn cmd_set_write_back(
             && object_file
                 .write_header(fd.as_raw_fd(), disk_len, obj_len, crc, &hint)
                 .is_ok();
+        // Written or failed: these bytes leave the backlog.
+        drop(backlog);
         if !written {
-            info::DISK_WRITE_ERRORS.fetch_add(1, Ordering::Relaxed);
             // Only we hold the file if the key is already gone: the drop unlinks it.
             if Arc::strong_count(&object_file) > 1 {
                 nvme::abandon_unwritten(object_id, hint);
             }
-        } else if !obj_ctx.read.load(Ordering::Relaxed) {
+            match late_ack {
+                Some(thread_ctx) => reply_err(
+                    &thread_ctx,
+                    &info::DISK_WRITE_ERRORS,
+                    ValkeyError::Str(errors::ERR_DISK_WRITE),
+                ),
+                None => {
+                    info::DISK_WRITE_ERRORS.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            return;
+        }
+        if let Some(thread_ctx) = late_ack {
+            thread_ctx.reply(VALKEY_OK);
+        }
+        if !obj_ctx.read.load(Ordering::Relaxed) {
             // On disk now. Unless a GET read it meanwhile, drop the DRAM copy: SETs would
             // otherwise fill the cache with objects nobody read and push out the ones GETs
             // read. A later GET promotes it like any other object.
@@ -1110,43 +1141,34 @@ fn cmd_set_write_back(
     });
 }
 
-/// Room left in the write-back backlog, in bytes. tokio's semaphore is fair: SETs get room
-/// in the order they asked.
-fn backlog_room() -> &'static tokio::sync::Semaphore {
-    static ROOM: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
-    ROOM.get_or_init(|| tokio::sync::Semaphore::new(backlog_cap()))
-}
+/// Bytes of SETs acked before their file was written, and not written yet.
+/// INFO `write_back_backlog_bytes`; never more than `write-back-backlog-size`.
+static BACKLOG_BYTES: AtomicU64 = AtomicU64::new(0);
 
-fn backlog_cap() -> usize {
-    (crate::write_back_backlog_size() as usize).min(tokio::sync::Semaphore::MAX_PERMITS)
-}
-
-/// Bytes of write-back SETs whose file is not written yet. INFO `write_back_backlog_bytes`.
 pub fn write_back_backlog_bytes() -> u64 {
-    (backlog_cap() - backlog_room().available_permits()) as u64
+    BACKLOG_BYTES.load(Ordering::Relaxed)
 }
 
-/// One write-back SET's share of the backlog, released when its flush ends.
-struct WriteBackBacklog {
-    _room: tokio::sync::SemaphorePermit<'static>,
-}
+/// One early-acked SET's bytes in the backlog, released when its write ends.
+struct WriteBackBacklog(u64);
 
 impl WriteBackBacklog {
-    /// Waits for `bytes` of room. The caller checked that `bytes` fits an empty backlog and
-    /// a u32, which is what the semaphore counts in.
-    async fn acquire(bytes: u64) -> Self {
-        let room = backlog_room();
-        let n = u32::try_from(bytes).expect("largeobj: write-back SET over u32::MAX bytes");
-        let permit = match room.try_acquire_many(n) {
-            Ok(permit) => permit,
-            Err(_) => {
-                info::WRITE_BACK_WAITS.fetch_add(1, Ordering::Relaxed);
-                room.acquire_many(n)
-                    .await
-                    .expect("largeobj: write-back backlog semaphore closed")
-            }
-        };
-        Self { _room: permit }
+    /// Counts `bytes` in the backlog if they fit under `write-back-backlog-size`; `None`
+    /// if they do not. Never waits.
+    fn try_reserve(bytes: u64) -> Option<Self> {
+        let cap = crate::write_back_backlog_size();
+        BACKLOG_BYTES
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                (cur + bytes <= cap).then_some(cur + bytes)
+            })
+            .ok()
+            .map(|_| Self(bytes))
+    }
+}
+
+impl Drop for WriteBackBacklog {
+    fn drop(&mut self) {
+        BACKLOG_BYTES.fetch_sub(self.0, Ordering::Relaxed);
     }
 }
 

@@ -242,10 +242,9 @@ lazy_static::lazy_static! {
     pub static ref CFG_MAX_CACHED_FDS: AtomicI64 = AtomicI64::new(DEFAULT_MAX_CACHED_FDS);
 
     /// `durable-sets no`: most bytes of acked SETs whose file is not written yet, so the most
-    /// a crash can lose. A SET that would go past it waits, in arrival order, until flushes
-    /// make room. A SET bigger than it takes the staging path; 0 turns write-back off.
-    /// More than the disk needs in flight only lengthens the wait: on io2, 1 GiB raised
-    /// write latency from about 4 to 28 ms with no throughput gained. Default: 256 MiB.
+    /// a crash can lose. A SET that would go past it is still written at once, and acked
+    /// when its write lands, as a durable SET is; no SET waits for room. A SET bigger than
+    /// it takes the staging path; 0 turns write-back off. Default: 256 MiB.
     pub static ref CFG_WRITE_BACK_BACKLOG_SIZE: AtomicI64 = AtomicI64::new(DEFAULT_WRITE_BACK_BACKLOG_SIZE);
 
     /// Most DRAM segments one grow adds, built in parallel (fewer when the memory watermark
