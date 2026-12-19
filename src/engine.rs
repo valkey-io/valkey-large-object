@@ -835,44 +835,29 @@ fn cmd_set_tiered(
     object_id: ObjectId,
     old_oid: Option<ObjectId>,
 ) {
-    // Write-back: ack from the DRAM cache and write the file in the background. A SET waits,
-    // in arrival order, for room in the backlog of acked-but-unwritten bytes
-    // (`write-back-backlog-size`). When SETs arrive faster than the disk writes them, each
-    // then waits about as long as a durable SET, instead of some acking at once and the rest
-    // taking the staging path behind the whole backlog. A SET bigger than the cap, or that
-    // finds the DRAM pool full, growing, or mid-rebuild, takes the staging path.
+    // Write-back: ack from the DRAM cache and write the file in the background. Once its
+    // bytes are in DRAM, a SET waits, in arrival order, for room in the backlog of
+    // acked-but-unwritten bytes (`write-back-backlog-size`) before it acks. When SETs arrive
+    // faster than the disk writes them, each then waits about as long as a durable SET. A
+    // SET bigger than the cap, or that finds the DRAM pool full, growing, or mid-rebuild,
+    // takes the staging path.
     if !crate::durable_sets()
         && obj_len <= crate::max_promote_size()
         && obj_len <= crate::write_back_backlog_size()
         && obj_len <= u64::from(u32::MAX)
     {
-        crate::runtime_handle().spawn(async move {
-            let backlog = WriteBackBacklog::acquire(obj_len).await;
-            match storage::get_dram_pool().alloc_without_waiting(obj_len) {
-                Some(buffers) => cmd_set_write_back(
-                    key_name,
-                    obj_len,
-                    data_source,
-                    thread_ctx,
-                    object_id,
-                    old_oid,
-                    buffers,
-                    backlog,
-                ),
-                None => {
-                    drop(backlog);
-                    cmd_set_staging(
-                        key_name,
-                        obj_len,
-                        data_source,
-                        thread_ctx,
-                        object_id,
-                        old_oid,
-                    );
-                }
-            }
-        });
-        return;
+        if let Some(buffers) = storage::get_dram_pool().alloc_without_waiting(obj_len) {
+            cmd_set_write_back(
+                key_name,
+                obj_len,
+                data_source,
+                thread_ctx,
+                object_id,
+                old_oid,
+                buffers,
+            );
+            return;
+        }
     }
     cmd_set_staging(
         key_name,
@@ -987,7 +972,6 @@ fn cmd_set_write_back(
     object_id: ObjectId,
     old_oid: Option<ObjectId>,
     buffers: Vec<storage::SegmentBuffer>,
-    backlog: WriteBackBacklog,
 ) {
     let unevictable = (
         storage::UnevictableOID::new(object_id),
@@ -996,8 +980,8 @@ fn cmd_set_write_back(
     // The context owns the buffers from here: every early return frees them by Drop.
     let obj_ctx = Arc::new(ObjectContext::new_ready(buffers));
     crate::runtime_handle().spawn(async move {
-        // Both held until the task ends: the flush has landed or failed.
-        let _keep = (unevictable, backlog);
+        // Held until the task ends: the flush has landed or failed.
+        let _unevictable = unevictable;
         let dram_pool = storage::get_dram_pool();
         let chunk_size = crate::chunk_size();
         let (crc, client_crc) =
@@ -1016,6 +1000,9 @@ fn cmd_set_write_back(
             );
             return;
         }
+        // Room in the backlog, held until the flush ends. Taken only now that the bytes are
+        // in DRAM: a SET still arriving over the network has nothing for the disk to write.
+        let _backlog = WriteBackBacklog::acquire(obj_len).await;
         // Charge the disk and open the file before the ack, as the staging path does.
         let mut chunk_iter = ChunkIterator::new(obj_len, chunk_size, obj_ctx.buffers.len(), None);
         let disk_len = storage::object_disk_len(&mut chunk_iter);
