@@ -955,11 +955,13 @@ fn cmd_set_staging(
 /// - If the object fits in `write-back-backlog-size` with the other acked-but-unwritten
 ///   bytes, the client is acked before the write and the bytes count in the backlog
 ///   until it lands (`write_back_sets`).
-/// - Otherwise the client is acked when the write lands, as a durable SET is
-///   (`write_back_acks_on_write`).
+/// - Otherwise the write starts anyway, and the client is acked when the bytes fit (as
+///   earlier writes land; `write_back_sets`) or when its own write lands
+///   (`write_back_acks_on_write`), whichever comes first.
 ///
-/// So acked-but-unwritten bytes never pass the limit, no SET waits behind another, and a
-/// SET is never acked later than its own write. Once written, the DRAM copy is dropped
+/// So acked-but-unwritten bytes never pass the limit, no SET waits behind another (a
+/// small SET that fits takes room before a big one that does not), the disk always has
+/// every received object to write, and a SET is never acked later than its own write. Once written, the DRAM copy is dropped
 /// unless a GET read it.
 ///
 /// Until the write lands the object is unevictable: the task holds the `ObjectContext`
@@ -1067,19 +1069,16 @@ fn cmd_set_write_back(
         }
         let db = thread_ctx.db as u32;
         // Ack now if the bytes fit in the backlog; then the write below is off the
-        // client's latency. Otherwise keep the client until the write lands.
-        let backlog = WriteBackBacklog::try_reserve(obj_len);
-        let late_ack = match backlog {
+        // client's latency. Otherwise keep the client until they fit or the write lands.
+        let mut backlog = WriteBackBacklog::try_reserve(obj_len);
+        let mut unacked = match backlog {
             Some(_) => {
                 info::WRITE_BACK_SETS.fetch_add(1, Ordering::Relaxed);
                 thread_ctx.reply(VALKEY_OK);
                 drop(thread_ctx);
                 None
             }
-            None => {
-                info::WRITE_BACK_ACKS_ON_WRITE.fetch_add(1, Ordering::Relaxed);
-                Some(thread_ctx)
-            }
+            None => Some(thread_ctx),
         };
 
         // An early ack never waited on the DRAM ring, so a pending iovec-table rebuild must
@@ -1104,20 +1103,51 @@ fn cmd_set_write_back(
         let target = crate::stream::Target::NvmeWrite { buffers, pool };
         let chunk_iter = ChunkIterator::new(obj_len, chunk_size, buffers.len(), None);
         let hint = storage::KeyHint::new(db, &key_name);
-        let written = crate::stream::run_set(&job, chunk_iter, &source, &target, |_| crc)
-            .await
-            .is_ok()
-            && object_file
-                .write_header(fd.as_raw_fd(), disk_len, obj_len, crc, &hint)
-                .is_ok();
+        let written = {
+            let write = async {
+                crate::stream::run_set(&job, chunk_iter, &source, &target, |_| crc)
+                    .await
+                    .is_ok()
+                    && object_file
+                        .write_header(fd.as_raw_fd(), disk_len, obj_len, crc, &hint)
+                        .is_ok()
+            };
+            tokio::pin!(write);
+            // Not acked yet: ack as soon as the bytes fit in the backlog or the write lands,
+            // whichever comes first. The write is never cancelled: its buffers are in flight.
+            match unacked.take() {
+                None => write.await,
+                Some(thread_ctx) => {
+                    let room = WriteBackBacklog::reserve_when_room(obj_len);
+                    tokio::pin!(room);
+                    // `select` polls the write first, so a write that lands acks on it.
+                    match futures::future::select(&mut write, room).await {
+                        futures::future::Either::Left((written, _)) => {
+                            unacked = Some(thread_ctx);
+                            written
+                        }
+                        futures::future::Either::Right((room, _)) => {
+                            backlog = Some(room);
+                            info::WRITE_BACK_SETS.fetch_add(1, Ordering::Relaxed);
+                            thread_ctx.reply(VALKEY_OK);
+                            drop(thread_ctx);
+                            write.await
+                        }
+                    }
+                }
+            }
+        };
         // Written or failed: these bytes leave the backlog.
         drop(backlog);
+        if unacked.is_some() {
+            info::WRITE_BACK_ACKS_ON_WRITE.fetch_add(1, Ordering::Relaxed);
+        }
         if !written {
             // Only we hold the file if the key is already gone: the drop unlinks it.
             if Arc::strong_count(&object_file) > 1 {
                 nvme::abandon_unwritten(object_id, hint);
             }
-            match late_ack {
+            match unacked {
                 Some(thread_ctx) => reply_err(
                     &thread_ctx,
                     &info::DISK_WRITE_ERRORS,
@@ -1129,7 +1159,7 @@ fn cmd_set_write_back(
             }
             return;
         }
-        if let Some(thread_ctx) = late_ack {
+        if let Some(thread_ctx) = unacked {
             thread_ctx.reply(VALKEY_OK);
         }
         if !obj_ctx.read.load(Ordering::Relaxed) {
@@ -1164,11 +1194,30 @@ impl WriteBackBacklog {
             .ok()
             .map(|_| Self(bytes))
     }
+
+    /// Counts `bytes` in the backlog once they fit. Retried each time room is freed, by
+    /// every waiter, so a small SET that fits is not held behind a big one that does not.
+    async fn reserve_when_room(bytes: u64) -> Self {
+        loop {
+            // Registered before the check, so a release between the two still wakes us.
+            let freed = ROOM_FREED.notified();
+            tokio::pin!(freed);
+            freed.as_mut().enable();
+            if let Some(reserved) = Self::try_reserve(bytes) {
+                return reserved;
+            }
+            freed.await;
+        }
+    }
 }
+
+/// Wakes the SETs waiting in `reserve_when_room` when backlog bytes are released.
+static ROOM_FREED: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 impl Drop for WriteBackBacklog {
     fn drop(&mut self) {
         BACKLOG_BYTES.fetch_sub(self.0, Ordering::Relaxed);
+        ROOM_FREED.notify_waiters();
     }
 }
 

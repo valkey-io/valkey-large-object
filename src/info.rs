@@ -17,7 +17,7 @@ pub static DISK_WRITE_ERRORS: AtomicU64 = AtomicU64::new(0);
 /// SETs acked from the DRAM cache before their file was written (`durable-sets no`).
 pub static WRITE_BACK_SETS: AtomicU64 = AtomicU64::new(0);
 /// `durable-sets no` SETs written from the DRAM cache but acked when written, because
-/// the backlog was full.
+/// the backlog stayed full until then.
 pub static WRITE_BACK_ACKS_ON_WRITE: AtomicU64 = AtomicU64::new(0);
 /// `durable-sets no` SETs that took the staging path: bigger than the backlog or
 /// max-promote-size, or the DRAM pool had no room.
