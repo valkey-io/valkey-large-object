@@ -30,9 +30,9 @@
 //! ## The seam is a per-chunk ready stream, so interleave falls out for free
 //!
 //! `drive_window` does NOT "produce the whole batch, then consume the whole batch".
-//! It fans out each chunk's `Source::produce` future into a `FuturesUnordered`
-//! and, **as each one resolves**, immediately hands that chunk to
-//! `Target::consume`. So the target acts on chunk *i* the instant its source
+//! Each of its `batch_width` lanes runs a chunk's `Source::produce` and, **as soon
+//! as it resolves**, hands that chunk to `Target::consume`, then starts its next
+//! chunk. So the target acts on chunk *i* the instant its source
 //! read lands — the Tiered-EFA SET network↔disk overlap that used to be a
 //! hand-written special case is now the generic behaviour of every path.
 //!
@@ -43,11 +43,12 @@
 //!
 //! ## Window = backpressure = buffer-reuse safety
 //!
-//! The driver reuses a fixed window of `batch_width` pool buffers across batches.
-//! A batch is fully drained (every produce AND its consume complete) before the
-//! next batch reuses those buffers, so a buffer is never overwritten while an
-//! in-flight WriteFixed / fi_write still references it. That drain-per-batch IS
-//! the bound; there is no separate channel to size.
+//! At most `batch_width` chunks are in flight, one per lane. With a rotating window
+//! of `batch_width` pool buffers, each lane owns one buffer and reuses it only after
+//! its previous chunk's consume completed, so a buffer is never overwritten while an
+//! in-flight WriteFixed / fi_write still references it. A lane refills as soon as its
+//! chunk is done, so the window stays full instead of draining between batches. The
+//! lane count IS the bound; there is no separate channel to size.
 //!
 //! ## Cleanup model
 //!
@@ -63,8 +64,8 @@
 #![allow(async_fn_in_trait)]
 
 use std::os::unix::io::RawFd;
-use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use futures::stream::FuturesUnordered;
 use futures::StreamExt;
@@ -490,16 +491,26 @@ async fn test_inject_promotion_failure(p: &PromotionProgress<'_>) -> Result<(), 
     Err(StreamError::NvmeRead)
 }
 
-/// The shared window loop for BOTH verbs: snapshot each batch, fan out
-/// `source.produce`, and as each chunk lands feed `target.consume` (the
-/// interleave), latching the first source and first target error. This is the
-/// only code GET and SET share, so it lives here once; `run_get` / `run_set` wrap
-/// it with their own pre/post work.
+/// The shared window loop for BOTH verbs. The window is `batch_width` lanes; lane `j`
+/// moves chunks `j`, `j + width`, `j + 2*width`, ... one at a time, each produce →
+/// (record CRC) → consume. A lane starts its next chunk as soon as its last one is
+/// done, so the window stays full until the object runs out of chunks: one slow chunk
+/// holds back only its own lane, not every chunk after it. This is the only code GET
+/// and SET share, so it lives here once; `run_get` / `run_set` wrap it with their own
+/// pre/post work.
+///
+/// Buffer reuse: a lane's chunks share one buffer when the buffers are a rotating
+/// window (`buffer_idx == index % width`), and each chunk has its own when the buffers
+/// hold the whole object (`buffer_idx == index`). Either way no two chunks in flight
+/// share a buffer, and a lane reuses its buffer only after its last chunk's consume
+/// (the WriteFixed / fi_write that references it) completed.
 ///
 /// `progress` present ⇒ DRAM promotion (a GET): a target (EFA-write) error is
-/// latched but the loop keeps filling DRAM for coalesced waiters, and the loop
-/// marks Ready on completion. Absent ⇒ a target error aborts at once.
-/// A source error always aborts (evicting the half-filled DRAM entry under `progress`).
+/// latched but the lanes keep filling DRAM for coalesced waiters, and the loop
+/// marks Ready on completion. Absent ⇒ a target error stops every lane.
+/// A source error always stops every lane and aborts (evicting the half-filled DRAM
+/// entry under `progress`). Every lane finishes its chunk in flight before the loop
+/// returns, so no buffer is released while the kernel or the NIC still uses it.
 ///
 /// Returns the (advanced) iterator — so the caller can compute the object CRC from
 /// its recorded per-chunk checksums — and the latched target error, if any.
@@ -510,96 +521,107 @@ async fn drive_window(
     target: &Target<'_>,
     progress: Option<&PromotionProgress<'_>>,
 ) -> Result<(ChunkIterator, Option<StreamError>), StreamError> {
-    let total_chunks = chunk_iter.total_chunks();
-    let window = job.batch_width;
-    let mut chunks_done: u32 = 0;
-    let mut target_err: Option<StreamError> = None;
-
-    while chunks_done < total_chunks {
-        if let Some(p) = progress {
-            if crate::test_fail_promotion_read() {
-                test_inject_promotion_failure(p).await?;
-            }
+    if let Some(p) = progress {
+        if crate::test_fail_promotion_read() {
+            test_inject_promotion_failure(p).await?;
         }
-        let batch_count = window.min((total_chunks - chunks_done) as usize);
-
-        // Snapshot this batch's chunks (advances the iterator by batch_count).
-        // next_chunk() lazily computes the per-chunk EFA addrs; clone each out of
-        // the borrowed iterator so it can move into a per-chunk future below.
-        let mut batch: Vec<ChunkRef> = Vec::with_capacity(batch_count);
-        for _ in 0..batch_count {
+    }
+    let total_chunks = chunk_iter.total_chunks() as usize;
+    let width = job.batch_width.min(total_chunks);
+    // Snapshot every chunk up front (next_chunk lazily maps the EFA addrs).
+    let chunks: Vec<ChunkRef> = (0..total_chunks)
+        .map(|_| {
             let c = chunk_iter
                 .next_chunk()
-                .expect("ChunkIterator out of bounds");
-            batch.push(c.clone());
-        }
+                .expect("ChunkIterator out of bounds")
+                .clone();
+            let i = c.index as usize;
+            assert!(
+                c.buffer_idx == i || c.buffer_idx == i % width,
+                "drive_window: chunk {i} in buffer {} would share it with another lane",
+                c.buffer_idx
+            );
+            c
+        })
+        .collect();
 
-        // Per-chunk ready stream: fan out every source.produce, and as each
-        // resolves, immediately run target.consume — that IS the interleave.
-        // Each chunk flows produce → (record CRC) → consume, moving by value.
-        let mut produce = FuturesUnordered::new();
-        for chunk in batch.into_iter() {
-            produce.push(async move {
-                let r = source.produce(job.fd, &chunk, job.chunk_size).await;
-                (chunk, r)
-            });
-        }
-        let mut consume = FuturesUnordered::new();
-        let mut source_err: Option<StreamError> = None;
+    let stop = AtomicBool::new(false);
+    let source_err: Mutex<Option<StreamError>> = Mutex::new(None);
+    let target_err: Mutex<Option<StreamError>> = Mutex::new(None);
+    let crcs: Mutex<Vec<(u32, Crc)>> = Mutex::new(Vec::new());
+    let latch = |slot: &Mutex<Option<StreamError>>, e: StreamError| {
+        slot.lock()
+            .expect("stream error lock poisoned")
+            .get_or_insert(e);
+    };
+    let target_failed = || {
+        target_err
+            .lock()
+            .expect("stream error lock poisoned")
+            .is_some()
+    };
 
-        while let Some((chunk, produced)) = produce.next().await {
-            match produced {
-                Ok(produced_crc) => {
-                    // EFA-read SET yields a per-chunk transport CRC; record it on the
-                    // driver-owned iterator so run_set can combine_checksums. Other
-                    // sources yield None and record nothing.
-                    if let Some(crc) = produced_crc {
-                        chunk_iter.record_checksum(chunk.index, crc);
-                    }
-                    // Once any error is latched, stop feeding the target but keep
+    let lane = |first: usize| {
+        let (chunks, stop, source_err, target_err, crcs) =
+            (&chunks, &stop, &source_err, &target_err, &crcs);
+        async move {
+            for chunk in chunks[first..].iter().step_by(width) {
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                match source.produce(job.fd, chunk, job.chunk_size).await {
+                    // Once a target error is latched, stop feeding the target but keep
                     // producing so a promotion's DRAM copy still fills for waiters.
-                    if target_err.is_none() && source_err.is_none() {
+                    Ok(produced_crc) => {
+                        // EFA-read SET yields a per-chunk transport CRC; run_set combines them.
+                        if let Some(crc) = produced_crc {
+                            crcs.lock()
+                                .expect("crc lock poisoned")
+                                .push((chunk.index, crc));
+                        }
+                        if target_failed() {
+                            continue;
+                        }
                         let buf_ptr = source.buffer_ptr(chunk.buffer_idx) as usize;
-                        consume.push(async move {
-                            target
-                                .consume(job.fd, &chunk, buf_ptr, job.chunk_size)
-                                .await
-                        });
+                        if let Err(e) = target.consume(job.fd, chunk, buf_ptr, job.chunk_size).await
+                        {
+                            latch(target_err, e);
+                            if progress.is_none() {
+                                stop.store(true, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        latch(source_err, e);
+                        stop.store(true, Ordering::Relaxed);
                     }
                 }
-                Err(e) if source_err.is_none() => source_err = Some(e),
-                Err(_) => {}
             }
         }
-        // Drain the consume side; first target error wins (latched, not aborted-in-place).
-        while let Some(res) = consume.next().await {
-            if let Err(e) = res {
-                if target_err.is_none() {
-                    target_err = Some(e);
-                }
-            }
-        }
+    };
+    futures::future::join_all((0..width).map(lane)).await;
 
-        // A source error is fatal to the whole op (bad disk read / lost client read).
-        if let Some(e) = source_err {
-            if let Some(p) = progress {
-                p.obj_ctx
-                    .set_promotion_failure(storage::PromotionFailureReason::ReadError);
-                p.dram_pool.remove_object(&p.object_id); // evict half-filled DRAM entry
-            }
+    for (index, crc) in crcs.into_inner().expect("crc lock poisoned") {
+        chunk_iter.record_checksum(index, crc);
+    }
+    let target_err = target_err.into_inner().expect("stream error lock poisoned");
+
+    // A source error is fatal to the whole op (bad disk read / lost client read).
+    if let Some(e) = source_err.into_inner().expect("stream error lock poisoned") {
+        if let Some(p) = progress {
+            p.obj_ctx
+                .set_promotion_failure(storage::PromotionFailureReason::ReadError);
+            p.dram_pool.remove_object(&p.object_id); // evict half-filled DRAM entry
+        }
+        return Err(e);
+    }
+
+    // A target (client-transfer) error: without a progress hook (streaming GET
+    // or any SET) abort; a DRAM promotion surfaces it to the caller after filling.
+    if let Some(e) = target_err {
+        if progress.is_none() {
             return Err(e);
         }
-
-        // A target (client-transfer) error: without a progress hook (streaming GET
-        // or any SET) abort now; a DRAM promotion latches it and keeps filling for
-        // coalesced waiters, surfacing the error to the caller after the loop.
-        if let Some(e) = target_err {
-            if progress.is_none() {
-                return Err(e);
-            }
-        }
-
-        chunks_done += batch_count as u32;
     }
 
     if let Some(p) = progress {
