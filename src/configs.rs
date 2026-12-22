@@ -111,6 +111,10 @@ pub const MAX_VICTIM_SAMPLE_SIZE: i64 = 64;
 pub const DEFAULT_MAX_CACHED_FDS: i64 = 16_384;
 pub const MIN_MAX_CACHED_FDS: i64 = 0;
 pub const MAX_MAX_CACHED_FDS: i64 = 1_048_576;
+// write-back-backlog-size
+pub const DEFAULT_WRITE_BACK_BACKLOG_SIZE: i64 = 256 * 1024 * 1024; // 256 MiB
+pub const MIN_WRITE_BACK_BACKLOG_SIZE: i64 = 0;
+pub const MAX_WRITE_BACK_BACKLOG_SIZE: i64 = i64::MAX;
 // scaling-expand-watermark
 pub const DEFAULT_SCALING_EXPAND_WATERMARK: i64 = 80; // stored as percent
 pub const MIN_SCALING_EXPAND_WATERMARK: i64 = 50;
@@ -233,6 +237,12 @@ lazy_static::lazy_static! {
     /// module range; a larger value is clamped with a warning.
     pub static ref CFG_MAX_CACHED_FDS: AtomicI64 = AtomicI64::new(DEFAULT_MAX_CACHED_FDS);
 
+    /// `durable-sets no`: most bytes of acked SETs whose file is not written yet, so the most
+    /// a crash can lose. A SET that would go past it is still written at once, and acked
+    /// when it gets room (in arrival order) or its own write lands, whichever is first. A SET bigger than
+    /// it takes the staging path; 0 turns write-back off. Default: 256 MiB.
+    pub static ref CFG_WRITE_BACK_BACKLOG_SIZE: AtomicI64 = AtomicI64::new(DEFAULT_WRITE_BACK_BACKLOG_SIZE);
+
     /// Proactive expand watermark (0.0–1.0). When DRAMPool utilization exceeds this
     /// ratio, a new segment is added ahead of time. Default: 0.80 (80%).
     pub static ref CFG_SCALING_EXPAND_WATERMARK: AtomicI64 = AtomicI64::new(DEFAULT_SCALING_EXPAND_WATERMARK);
@@ -256,6 +266,14 @@ lazy_static::lazy_static! {
     ///
     /// DEFAULT: yes (production path — always use O_DIRECT on XFS/NVMe instance store).
     pub static ref CFG_DIRECT_IO: AtomicBool = AtomicBool::new(true);
+
+    /// Whether a Tiered SET is acked only after its file is written. When "no", a SET that
+    /// fits `max-promote-size` is acked once its bytes are in the DRAM cache, and written
+    /// to disk in the background. Disk is charged before the ack. A crash or a disk error
+    /// before the write lands loses the object, which then reads as missing.
+    ///
+    /// DEFAULT: yes (acked after the file is written).
+    pub static ref CFG_DURABLE_SETS: AtomicBool = AtomicBool::new(true);
 
     /// When false, BLOB.* commands from clients are rejected. Existing keys are kept and
     /// replicated commands still apply. Default: true.
@@ -392,6 +410,10 @@ pub fn bench_mode() -> bool {
     CFG_BENCH_MODE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+pub fn write_back_backlog_size() -> u64 {
+    CFG_WRITE_BACK_BACKLOG_SIZE.load(std::sync::atomic::Ordering::Relaxed) as u64
+}
+
 pub fn scaling_poll_ms() -> u64 {
     CFG_SCALING_POLL_MS.load(std::sync::atomic::Ordering::Relaxed) as u64
 }
@@ -480,6 +502,10 @@ pub fn would_cross_memory_watermark(ctx: &Context, extra_bytes: u64) -> bool {
 
 pub fn direct_io() -> bool {
     CFG_DIRECT_IO.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn durable_sets() -> bool {
+    CFG_DURABLE_SETS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 pub fn module_enabled() -> bool {

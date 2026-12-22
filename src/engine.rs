@@ -690,7 +690,6 @@ fn cmd_set_dram(
     object_id: ObjectId,
 ) {
     let dram_pool = storage::get_dram_pool();
-    let chunk_size = crate::chunk_size();
     // Overwriting a key is safe: the winning commit's set_value fires lo_free on the
     // replaced LoValue, dropping its Arc<ObjectContext> (the DRAMPool entry). Dram mode
     // has no file, so there is no fd or .dat to tear down here.
@@ -717,53 +716,8 @@ fn cmd_set_dram(
                 bufs
             }
         };
-        // Move every chunk into the DRAM buffers via the ONE streaming driver
-        // (source=TCP payload or EFA client, target=DRAM resident).
-        // Cap the window like the other streams: a whole-object batch floods the
-        // fabric's shared in-flight queue and starves concurrent GET writes.
-        let job = crate::stream::StreamJob::for_dram(
-            obj_len,
-            chunk_size,
-            0,
-            buffers.len().min(crate::max_buffers_per_op()),
-        );
-        let target = crate::stream::Target::DramResident;
-        // The one per-transport branch: build the source + choose the object-CRC rule.
-        let (result, client_crc) = match data_source {
-            DataSource::Tcp(data) => {
-                let chunk_iter = ChunkIterator::new(obj_len, chunk_size, buffers.len(), None);
-                let source = crate::stream::Source::TcpInline {
-                    data: &data,
-                    buffers: &buffers,
-                    pool: crate::stream::Pool::Dram(dram_pool),
-                };
-                let result = crate::stream::run_set(&job, chunk_iter, &source, &target, |_| {
-                    crc_fast::checksum(crc_fast::CrcAlgorithm::Crc32Iscsi, &data) as u32
-                })
-                .await;
-                (result, None)
-            }
-            DataSource::Efa {
-                session,
-                addrs,
-                client_crc,
-            } => {
-                let chunk_iter =
-                    ChunkIterator::new(obj_len, chunk_size, buffers.len(), Some(addrs));
-                let source = crate::stream::Source::EfaRead {
-                    session,
-                    buffers: &buffers,
-                    pool: crate::stream::Pool::Dram(dram_pool),
-                };
-                let result = crate::stream::run_set(&job, chunk_iter, &source, &target, |ci| {
-                    ci.combine_checksums()
-                })
-                .await;
-                (result, client_crc)
-            }
-        };
-        let crc = match result {
-            Ok(crc) => crc,
+        let (crc, client_crc) = match stream_set_into_dram(&buffers, obj_len, data_source).await {
+            Ok(done) => done,
             Err(e) => {
                 crate::stream::reply_stream_err(&thread_ctx, e);
                 dram_pool.free_n(&buffers);
@@ -816,10 +770,107 @@ fn cmd_set_dram(
     });
 }
 
+/// Move a SET's bytes into the DRAM `buffers` through the ONE streaming driver
+/// (source = TCP payload or EFA client, target = DRAM resident). Returns the object CRC,
+/// and the client's CRC if it sent one. Window capped like the other streams: a
+/// whole-object batch floods the fabric's shared in-flight queue and starves concurrent
+/// GET writes.
+async fn stream_set_into_dram(
+    buffers: &[storage::SegmentBuffer],
+    obj_len: u64,
+    data_source: DataSource,
+) -> Result<(Crc, Option<u32>), crate::stream::StreamError> {
+    let dram_pool = storage::get_dram_pool();
+    let chunk_size = crate::chunk_size();
+    let job = crate::stream::StreamJob::for_dram(
+        obj_len,
+        chunk_size,
+        0,
+        buffers.len().min(crate::max_buffers_per_op()),
+    );
+    let target = crate::stream::Target::DramResident;
+    // The one per-transport branch: build the source + choose the object-CRC rule.
+    match data_source {
+        DataSource::Tcp(data) => {
+            let chunk_iter = ChunkIterator::new(obj_len, chunk_size, buffers.len(), None);
+            let source = crate::stream::Source::TcpInline {
+                data: &data,
+                buffers,
+                pool: crate::stream::Pool::Dram(dram_pool),
+            };
+            let crc = crate::stream::run_set(&job, chunk_iter, &source, &target, |_| {
+                crc_fast::checksum(crc_fast::CrcAlgorithm::Crc32Iscsi, &data) as u32
+            })
+            .await?;
+            Ok((crc, None))
+        }
+        DataSource::Efa {
+            session,
+            addrs,
+            client_crc,
+        } => {
+            let chunk_iter = ChunkIterator::new(obj_len, chunk_size, buffers.len(), Some(addrs));
+            let source = crate::stream::Source::EfaRead {
+                session,
+                buffers,
+                pool: crate::stream::Pool::Dram(dram_pool),
+            };
+            let crc = crate::stream::run_set(&job, chunk_iter, &source, &target, |ci| {
+                ci.combine_checksums()
+            })
+            .await?;
+            Ok((crc, client_crc))
+        }
+    }
+}
+
 // ─── Tiered SET ──────────────────────────────────────────────────────────────
 
 /// Tiered SET: streaming batch write to NVMe via NVMePool buffer window.
 fn cmd_set_tiered(
+    key_name: Vec<u8>,
+    obj_len: u64,
+    data_source: DataSource,
+    thread_ctx: BlockedRequest,
+    object_id: ObjectId,
+    old_oid: Option<ObjectId>,
+) {
+    // Write-back: write the file from the DRAM cache, acking before the write when the
+    // backlog has room (`cmd_set_write_back`). A SET bigger than the backlog could never
+    // ack early, so it, a SET over max-promote-size, and one that finds the DRAM pool
+    // full, growing, or mid-rebuild take the staging path (`write_back_staging_sets`).
+    if !crate::durable_sets() {
+        if obj_len <= crate::max_promote_size()
+            && obj_len <= crate::write_back_backlog_size()
+            && obj_len <= u64::from(u32::MAX)
+        {
+            if let Some(buffers) = storage::get_dram_pool().alloc_without_waiting(obj_len) {
+                cmd_set_write_back(
+                    key_name,
+                    obj_len,
+                    data_source,
+                    thread_ctx,
+                    object_id,
+                    old_oid,
+                    buffers,
+                );
+                return;
+            }
+        }
+        info::WRITE_BACK_STAGING_SETS.fetch_add(1, Ordering::Relaxed);
+    }
+    cmd_set_staging(
+        key_name,
+        obj_len,
+        data_source,
+        thread_ctx,
+        object_id,
+        old_oid,
+    );
+}
+
+/// A Tiered SET through the NVMe staging buffers: acked once its file is written.
+fn cmd_set_staging(
     key_name: Vec<u8>,
     obj_len: u64,
     data_source: DataSource,
@@ -898,6 +949,279 @@ fn cmd_set_tiered(
     }
 }
 
+/// Tiered SET through the DRAM cache (`durable-sets no`). The bytes land in DRAM
+/// buffers, the disk is charged and the file opened (so ENOSPC and open errors still
+/// fail the SET before any ack), the key commits, and the file is written from the DRAM
+/// buffers at once. Nothing waits for room: the write limit decides only WHEN the client
+/// is acked.
+///
+/// - If the object fits in `write-back-backlog-size` with the other acked-but-unwritten
+///   bytes, the client is acked before the write and the bytes count in the backlog
+///   until it lands (`write_back_sets`).
+/// - Otherwise the write starts anyway, and the client is acked when its bytes get room
+///   (in arrival order, as earlier writes land; `write_back_sets`) or when its own write
+///   lands (`write_back_acks_on_write`), whichever comes first.
+///
+/// So acked-but-unwritten bytes never pass the limit, waiting SETs get room fairly, a SET
+/// queued behind a bigger one waits at most for its own write, the disk always has every
+/// received object to write, and a SET is never acked later than its own write. Once
+/// written, the DRAM copy is dropped unless a GET read it.
+///
+/// Until the write lands the object is unevictable: the task holds the `ObjectContext`
+/// (the DRAM evictor takes only objects the map alone holds) and the file's
+/// `UnevictableOID` (the disk evictor skips it). The write takes a `promotion_guard`
+/// after the early ack: that ack must not depend on it, since a pending rebuild of the
+/// DRAM ring waits for every guard holder. If the write fails after an early ack, the key
+/// is abandoned: it reads as missing and the reaper deletes it. A crash before the write
+/// lands loses the object the same way, by definition of this mode. If it fails before a
+/// late ack, the key is abandoned the same way and the client gets the write error.
+#[allow(clippy::too_many_arguments)]
+fn cmd_set_write_back(
+    key_name: Vec<u8>,
+    obj_len: u64,
+    data_source: DataSource,
+    thread_ctx: BlockedRequest,
+    object_id: ObjectId,
+    old_oid: Option<ObjectId>,
+    buffers: Vec<storage::SegmentBuffer>,
+) {
+    let unevictable = (
+        storage::UnevictableOID::new(object_id),
+        old_oid.map(storage::UnevictableOID::new),
+    );
+    // The context owns the buffers from here: every early return frees them by Drop.
+    let obj_ctx = Arc::new(ObjectContext::new_ready(buffers));
+    crate::runtime_handle().spawn(async move {
+        // Held until the task ends: the flush has landed or failed.
+        let _unevictable = unevictable;
+        let dram_pool = storage::get_dram_pool();
+        let chunk_size = crate::chunk_size();
+        let (crc, client_crc) =
+            match stream_set_into_dram(&obj_ctx.buffers, obj_len, data_source).await {
+                Ok(done) => done,
+                Err(e) => {
+                    crate::stream::reply_stream_err(&thread_ctx, e);
+                    return;
+                }
+            };
+        if client_crc.is_some_and(|expected| crc != expected) {
+            reply_err(
+                &thread_ctx,
+                &info::CRC_MISMATCH,
+                ValkeyError::Str(errors::ERR_CRC_MISMATCH),
+            );
+            return;
+        }
+        // Charge the disk and open the file before the ack, as the staging path does.
+        let mut chunk_iter = ChunkIterator::new(obj_len, chunk_size, obj_ctx.buffers.len(), None);
+        let disk_len = storage::object_disk_len(&mut chunk_iter);
+        if !nvme::try_reserve_nvme_disk_usage(nvme::allocated_disk_bytes(disk_len)) {
+            reply_err(
+                &thread_ctx,
+                &info::DISK_CAPACITY_EXCEEDED,
+                ValkeyError::Str(errors::ERR_OOM_DISK),
+            );
+            return;
+        }
+        let file_path = object_id.file_path(crate::storage::disk_dir());
+        let fd = match storage::open_nvme_file_for_write(&file_path, disk_len) {
+            Ok(fd) => fd,
+            Err(_e) => {
+                nvme::unlink(object_id);
+                nvme::decrease_nvme_disk_usage(nvme::allocated_disk_bytes(disk_len));
+                reply_err(
+                    &thread_ctx,
+                    &info::DISK_WRITE_ERRORS,
+                    ValkeyError::Str(errors::ERR_DISK_WRITE),
+                );
+                return;
+            }
+        };
+        // ObjectFile owns cleanup from here, once the last Arc (ours, the key's) drops.
+        let object_file = Arc::new(ObjectFile::new(object_id, disk_len));
+        let lo_value = LoValue::new(object_id, obj_len, crc, Some(object_file.clone()));
+        // Insert and commit on the main thread, so no shrink lands between.
+        let (commit_ctx, commit_key) = (obj_ctx.clone(), key_name.clone());
+        let outcome = thread_ctx
+            .on_main_thread(move |ctx| {
+                if dram_pool.is_segment_draining(commit_ctx.buffers[0].segment_idx) {
+                    // A shrink took the segment during the transfer.
+                    Err(ValkeyError::Str(errors::ERR_SET_VALUE))
+                } else {
+                    dram_pool.insert_object(object_id, commit_ctx);
+                    let outcome = commit_lo_value(ctx, &commit_key, object_id, lo_value);
+                    if !matches!(outcome, Ok(CommitOutcome::ValueSet)) {
+                        dram_pool.remove_object(&object_id);
+                    }
+                    outcome
+                }
+            })
+            .await;
+        match outcome {
+            Ok(CommitOutcome::ValueSet) => {}
+            Ok(CommitOutcome::StaleDiscarded) => {
+                // A newer SET already completed. Our file goes with `object_file`.
+                info::SET_FINALIZE_STALE.fetch_add(1, Ordering::Relaxed);
+                thread_ctx.reply(VALKEY_OK);
+                return;
+            }
+            Err(e) => {
+                reply_err(&thread_ctx, &info::SET_VALUE_FAILURES, e);
+                return;
+            }
+        }
+        let db = thread_ctx.db as u32;
+        // Ack now if the bytes fit in the backlog; then the write below is off the
+        // client's latency. Otherwise keep the client until they fit or the write lands.
+        let mut backlog = WriteBackBacklog::try_reserve(obj_len);
+        let mut unacked = match backlog {
+            Some(_) => {
+                info::WRITE_BACK_SETS.fetch_add(1, Ordering::Relaxed);
+                thread_ctx.reply(VALKEY_OK);
+                drop(thread_ctx);
+                None
+            }
+            None => Some(thread_ctx),
+        };
+
+        // An early ack never waited on the DRAM ring, so a pending iovec-table rebuild must
+        // not turn this SET away. Only the file write needs the ring: wait out the rebuild.
+        let _rebuild_guard = loop {
+            if let Some(guard) = storage::uring::promotion_guard() {
+                break guard;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        };
+        let buffers = &obj_ctx.buffers;
+        let pool = crate::stream::Pool::Dram(dram_pool);
+        let job = crate::stream::StreamJob::for_nvme(
+            fd.as_raw_fd(),
+            obj_len,
+            chunk_size,
+            object_id,
+            0,
+            buffers.len().min(crate::max_buffers_per_op()),
+        );
+        let source = crate::stream::Source::DramResident { buffers, pool };
+        let target = crate::stream::Target::NvmeWrite { buffers, pool };
+        let chunk_iter = ChunkIterator::new(obj_len, chunk_size, buffers.len(), None);
+        let hint = storage::KeyHint::new(db, &key_name);
+        let written = {
+            let write = async {
+                crate::stream::run_set(&job, chunk_iter, &source, &target, |_| crc)
+                    .await
+                    .is_ok()
+                    && object_file
+                        .write_header(fd.as_raw_fd(), disk_len, obj_len, crc, &hint)
+                        .is_ok()
+            };
+            tokio::pin!(write);
+            // Not acked yet: ack as soon as the bytes fit in the backlog or the write lands,
+            // whichever comes first. The write is never cancelled: its buffers are in flight.
+            match unacked.take() {
+                None => write.await,
+                Some(thread_ctx) => {
+                    let room = WriteBackBacklog::reserve_when_room(obj_len);
+                    tokio::pin!(room);
+                    // `select` polls the write first, so a write that lands acks on it.
+                    match futures::future::select(&mut write, room).await {
+                        futures::future::Either::Left((written, _)) => {
+                            unacked = Some(thread_ctx);
+                            written
+                        }
+                        futures::future::Either::Right((room, _)) => {
+                            backlog = Some(room);
+                            info::WRITE_BACK_SETS.fetch_add(1, Ordering::Relaxed);
+                            thread_ctx.reply(VALKEY_OK);
+                            drop(thread_ctx);
+                            write.await
+                        }
+                    }
+                }
+            }
+        };
+        // Written or failed: these bytes leave the backlog.
+        drop(backlog);
+        if unacked.is_some() {
+            info::WRITE_BACK_ACKS_ON_WRITE.fetch_add(1, Ordering::Relaxed);
+        }
+        if !written {
+            // Only we hold the file if the key is already gone: the drop unlinks it.
+            if Arc::strong_count(&object_file) > 1 {
+                nvme::abandon_unwritten(object_id, hint);
+            }
+            match unacked {
+                Some(thread_ctx) => reply_err(
+                    &thread_ctx,
+                    &info::DISK_WRITE_ERRORS,
+                    ValkeyError::Str(errors::ERR_DISK_WRITE),
+                ),
+                None => {
+                    info::DISK_WRITE_ERRORS.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            return;
+        }
+        if let Some(thread_ctx) = unacked {
+            thread_ctx.reply(VALKEY_OK);
+        }
+        if !obj_ctx.read.load(Ordering::Relaxed) {
+            // On disk now. Unless a GET read it meanwhile, drop the DRAM copy: SETs would
+            // otherwise fill the cache with objects nobody read and push out the ones GETs
+            // read. A later GET promotes it like any other object.
+            dram_pool.remove_object(&object_id);
+        }
+    });
+}
+
+/// Room left in the write-back backlog, in bytes: `write-back-backlog-size` less the
+/// bytes of SETs acked before their file was written. tokio's semaphore is fair: SETs
+/// waiting for room get it in the order they asked.
+fn backlog_room() -> &'static tokio::sync::Semaphore {
+    static ROOM: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    ROOM.get_or_init(|| tokio::sync::Semaphore::new(backlog_cap()))
+}
+
+fn backlog_cap() -> usize {
+    (crate::write_back_backlog_size() as usize).min(tokio::sync::Semaphore::MAX_PERMITS)
+}
+
+/// Bytes of SETs acked before their file was written, and not written yet.
+/// INFO `write_back_backlog_bytes`; never more than `write-back-backlog-size`.
+pub fn write_back_backlog_bytes() -> u64 {
+    (backlog_cap() - backlog_room().available_permits()) as u64
+}
+
+/// One early-acked SET's bytes in the backlog, released when its write ends.
+struct WriteBackBacklog {
+    _room: tokio::sync::SemaphorePermit<'static>,
+}
+
+impl WriteBackBacklog {
+    /// Takes `bytes` of room if it is free now; `None` if not. Never waits. The caller
+    /// checked that `bytes` fits an empty backlog and a u32, which the semaphore counts in.
+    fn try_reserve(bytes: u64) -> Option<Self> {
+        backlog_room()
+            .try_acquire_many(Self::permits(bytes))
+            .ok()
+            .map(|room| Self { _room: room })
+    }
+
+    /// Takes `bytes` of room once it frees, in arrival order. The caller races this against
+    /// the SET's own write, so a SET queued behind a bigger one acks when its write lands.
+    async fn reserve_when_room(bytes: u64) -> Self {
+        let room = backlog_room()
+            .acquire_many(Self::permits(bytes))
+            .await
+            .expect("largeobj: write-back backlog semaphore closed");
+        Self { _room: room }
+    }
+
+    fn permits(bytes: u64) -> u32 {
+        u32::try_from(bytes).expect("largeobj: write-back SET over u32::MAX bytes")
+    }
+}
+
 /// The per-transport variant of a Tiered NVMe SET — the ONLY thing that differs
 /// between the TCP and EFA write paths. `cmd_set_tiered_run` matches this once to build the
 /// right source + object-CRC rule; everything else in the envelope is shared.
@@ -969,7 +1293,7 @@ async fn cmd_set_tiered_run(
     );
     let target = crate::stream::Target::NvmeWrite {
         buffers: &stream_ctx.buffers,
-        pool: nvme_pool,
+        pool: crate::stream::Pool::Nvme(nvme_pool),
     };
     // The one per-transport branch: build the source + choose the object-CRC rule.
     let result = match &variant {
@@ -1066,6 +1390,7 @@ fn cmd_get_from_dram(
     if let Some(cache) = &dram_pool.cache {
         cache.stats.record_hit(&obj_ctx.stats);
     }
+    obj_ctx.read.store(true, Ordering::Relaxed);
     match transport {
         Transport::Tcp => {
             if crate::bench_mode() {
