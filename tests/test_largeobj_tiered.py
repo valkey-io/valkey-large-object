@@ -1249,14 +1249,14 @@ class TestLargeObjTieredReclaim(ValkeyLargeObjTestCaseBase):
 
 
 class TestLargeObjTieredReclaimOneSegment(ValkeyLargeObjTestCaseBase):
-    """Reclaim frees room in one segment, the least loaded, and allocates there.
-    Two 1 MiB segments: three 256 KiB objects fill segment 0, and the pool
-    expands once for the fourth. Segment 1 then gets the coldest objects, so a
-    reclaim that looked across the whole pool would take one of those. The
-    target is segment 0 (768 KiB vs 832 KiB) and its 3 entries are fewer than
-    the default victim-sample-size (5), so the victim choice there is exact.
-    The expand watermark is raised so the scaling cron never adds a third
-    segment (2 MiB, at most 78% full)."""
+    """Reclaim frees room in one segment, the one holding the coldest object in the
+    pool, and allocates there, not in the least-loaded segment. Two 1 MiB
+    segments: three 256 KiB objects fill segment 0, and the pool expands once for
+    the fourth; segment 1 ends fuller (832 KiB vs 768 KiB). The coldest object is
+    in segment 1, so the least-loaded rule would have demoted from segment 0
+    instead. victim-sample-size 16 exceeds the 7 cached objects, so the pool-wide
+    and in-segment victim choices are exact. The expand watermark is raised so
+    the scaling cron never adds a third segment (2 MiB, at most 78% full)."""
 
     OBJ = 256 * 1024
     SMALL = 64 * 1024
@@ -1271,6 +1271,7 @@ class TestLargeObjTieredReclaimOneSegment(ValkeyLargeObjTestCaseBase):
             f" promote-min-hits 1"
             f" lfu-decay-minutes 0"
             f" scaling-expand-watermark 95"
+            f" victim-sample-size 16"
             f" chunk-size 65536"
             f" bench-mode no"
             f" direct-io no"
@@ -1288,7 +1289,7 @@ class TestLargeObjTieredReclaimOneSegment(ValkeyLargeObjTestCaseBase):
 
         wait_for_true(cached)
 
-    def test_reclaims_only_in_target_segment(self):
+    def test_reclaims_in_the_coldest_objects_segment(self):
         client = self.server.get_new_client()
         # Segment 0: A, B, C (768 KiB). No maxmemory yet, so D expands the pool.
         for k in ('A', 'B', 'C', 'D'):
@@ -1308,24 +1309,81 @@ class TestLargeObjTieredReclaimOneSegment(ValkeyLargeObjTestCaseBase):
         assert info['largeobj_dram_objects'] == 7
         assert info['largeobj_dram_segments'] == 2
 
-        # One hit takes A and B from the initial LFU counter 5 to 6 (the first
-        # increment is certain). C and everything in segment 1 stay at 5.
-        for k in ('A', 'B'):
-            assert client.execute_command('BLOB.TCP_GET', k) == position_pattern(self.OBJ, k)
+        # One hit takes every object but E from the initial LFU counter 5 to 6 (the first
+        # increment is certain), so E, in segment 1, is the coldest in the pool.
+        sizes = {'A': self.OBJ, 'B': self.OBJ, 'C': self.OBJ, 'D': self.OBJ,
+                 'H': self.SMALL, 'F': self.OBJ}
+        for k, size in sizes.items():
+            assert client.execute_command('BLOB.TCP_GET', k) == position_pattern(size, k)
 
-        # G fits nowhere. The target is segment 0 (least loaded); its coldest
-        # entry is C, so exactly C goes, even though segment 1 is just as cold.
+        # G fits nowhere. The target is E's segment (1), not the least-loaded one (0), and
+        # E alone frees enough there: exactly E goes and G lands in segment 1.
         self._promote(client, 'G', position_pattern(self.OBJ, 'G'))
         info = client.info('largeobj_dram')
         assert info['largeobj_cache_demotions'] == 1, "no over-reclaim"
         assert info['largeobj_dram_objects'] == 7
         assert info['largeobj_dram_segments'] == 2
         assert info['largeobj_dram_scaling_expands'] == 1
-        assert client.execute_command('BLOB.INFO', 'C', 'TIER') == b'disk'
-        for k in ('A', 'B', 'D', 'E', 'H', 'F'):
+        assert client.execute_command('BLOB.INFO', 'E', 'TIER') == b'disk'
+        for k in ('A', 'B', 'C', 'D', 'H', 'F', 'G'):
             assert client.execute_command('BLOB.INFO', k, 'TIER') == b'dram', k
         # The reclaimed copy still reads back from NVMe.
-        assert client.execute_command('BLOB.TCP_GET', 'C') == position_pattern(self.OBJ, 'C')
+        assert client.execute_command('BLOB.TCP_GET', 'E') == position_pattern(self.OBJ, 'E')
+
+
+class TestLargeObjTieredReclaimSpreadsOverPool(ValkeyLargeObjTestCaseBase):
+    """A full pool of equal-size objects nobody reads: every segment ties on load,
+    so reclaim by least load alone always picked the lowest slot, recycling the
+    objects there while the rest of the pool kept stale data. Four 1 MiB segments
+    of three 256 KiB objects (a fourth never fits: allocator overhead). Six new
+    objects then need room: with the old rule only the lowest slot's originals go
+    and all nine in the other segments stay. Scores all tie, so the coldest-object
+    sample picks segments at random; all six landing on one slot is vanishingly
+    unlikely."""
+
+    OBJ = 256 * 1024
+    SEGMENTS = 4
+    PER_SEGMENT = 3
+
+    def get_module_args(self, data_dir, direct_io):
+        return (
+            f"operating-mode Tiered"
+            f" disk-dir {data_dir}"
+            f" disk-staging-size 4194304"
+            f" segment-size 1048576"
+            f" max-promote-size 262144"
+            f" promote-min-hits 1"
+            f" lfu-decay-minutes 0"
+            f" scaling-expand-watermark 95"
+            f" scaling-grow-segments 1"
+            f" chunk-size 65536"
+            f" bench-mode no"
+            f" direct-io no"
+            f" fabric-provider Emulated"
+        )
+
+    def test_full_pool_reclaim_spreads_over_segments(self):
+        client = self.server.get_new_client()
+        originals = [f'old_{i}' for i in range(self.SEGMENTS * self.PER_SEGMENT)]
+        for k in originals:
+            TestLargeObjTieredReclaimOneSegment._promote(self, client, k,
+                                                         position_pattern(self.OBJ, 'O'))
+        info = client.info('largeobj_dram')
+        assert info['largeobj_dram_segments'] == self.SEGMENTS
+        assert info['largeobj_cache_demotions'] == 0
+
+        TestLargeObjTieredReclaim._block_expansion(self, client)
+        for i in range(6):
+            k = f'new_{i}'
+            TestLargeObjTieredReclaimOneSegment._promote(self, client, k,
+                                                         position_pattern(self.OBJ, 'N'))
+        info = client.info('largeobj_dram')
+        assert info['largeobj_dram_segments'] == self.SEGMENTS
+        survivors = sum(client.execute_command('BLOB.INFO', k, 'TIER') == b'dram'
+                        for k in originals)
+        in_other_segments = (self.SEGMENTS - 1) * self.PER_SEGMENT
+        assert survivors < in_other_segments, \
+            f"{survivors} originals still cached: reclaim stayed in one segment"
 
 
 class TestLargeObjTieredFdCap(ValkeyLargeObjTestCaseBase):
