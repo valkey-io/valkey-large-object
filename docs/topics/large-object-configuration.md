@@ -60,6 +60,8 @@ For the full list, see the [module repository](https://github.com/valkey-io/valk
 | `largeobj.disk-maxmemory` | memory | `0` | 0 to 2^63-1 | Yes | Maximum disk use in `largeobj.disk-dir`. Each file counts as its length rounded up to 4KB, or, on a striped XFS, to the stripe unit for files of at least one stripe unit. On XFS, each file also counts its inode. A file also counts the metadata blocks that it uses outside its inode (see `disk_metadata_spills`). `0` is unlimited. |
 | `largeobj.max-object-size` | memory | `512mb` | 1 to 2^63-1 | Yes | Maximum object size for `BLOB.TCP_SET` and `BLOB.RDMA_SET`. `BLOB.TCP_SET` is also limited by the core `proto-max-bulk-len` (default 512MB). |
 | `largeobj.max-promote-size` | memory | `256mb` | 0 to 2^63-1 | Yes | `Tiered`: maximum size of an object that is promoted from disk to DRAM. `0` disables promotion. |
+| `largeobj.durable-sets` | bool | `yes` | `yes`, `no` | Yes | `Tiered`: `yes` acks a SET after its file is written. `no` acks a SET once its bytes are in the DRAM cache, up to `largeobj.write-back-backlog-size` of unwritten data, and writes the file right after. A crash or a disk error before the write lands loses the object, which then reads as missing. See [Acking SETs before the file is written](#acking-sets-before-the-file-is-written). |
+| `largeobj.write-back-backlog-size` | memory | `256mb` | 0 to 2^63-1 | No | `Tiered` with `largeobj.durable-sets no`: most bytes of acked SETs whose file is not written yet, so the most a crash can lose. A SET that would go past it is still written at once and is acked when it gets room or when its own write lands, whichever is first. A SET bigger than this value, or than `largeobj.max-promote-size`, is acked after its file is written. `0` turns write-back off. |
 | `largeobj.chunk-size` | memory | `1mb` | 4096 to 256mb | No | Chunk size for streaming I/O. Must be a multiple of 4096. |
 | `largeobj.max-buffers-per-op` | integer | `64` | 2 to 1024 | Yes | Maximum number of `largeobj.chunk-size` buffers that one streaming operation holds. In `Tiered` mode, a lower value lets more disk operations share the disk staging buffers. |
 | `largeobj.min-buffers-per-op` | integer | `2` | 1 to 1024 | Yes | `Tiered`: minimum number of `largeobj.chunk-size` buffers that a disk operation must get to start. If fewer buffers are free, the operation fails with `ERR disk staging buffer pool exhausted; retry later`. Must not be more than `largeobj.max-buffers-per-op`. |
@@ -71,6 +73,20 @@ For the full list, see the [module repository](https://github.com/valkey-io/valk
 | `largeobj.fabric-crc-pool-threads` | integer | `2` | 1 to 1024 | No | Number of threads that calculate checksums for `BLOB.RDMA_SET` transfers. |
 | `largeobj.max-rdma-registered-bytes` | memory | `380gb` | 0 to 2^63-1 | Yes | Maximum bytes of DRAM pool and disk staging segments that are registered with the fabric. The pool does not expand above this value. `0` is unlimited. No effect when the fabric is not available. |
 | `largeobj.enabled` | bool | `yes` | `yes`, `no` | Yes | `no` rejects all large object commands with `DISABLED largeobj module is disabled`. Stored keys stay, and core commands such as `DEL` still work on them. |
+
+## Acking SETs before the file is written
+
+By default, in `Tiered` mode, a SET is acked after its file is written. With `largeobj.durable-sets no`, the module acks a SET once its bytes are in the DRAM cache and writes the file right after, so the client does not wait for the disk.
+
+Each SET takes one of three paths:
+
+| Case | File write | Client gets OK |
+|:-----|:-----------|:---------------|
+| The object is bigger than `largeobj.max-promote-size` or `largeobj.write-back-backlog-size`, or the DRAM pool has no room | Through the disk staging buffers | After the file is written |
+| The unwritten data would go past `largeobj.write-back-backlog-size` and stays there until this SET's write lands | Starts at once, from DRAM | After its own file is written |
+| The unwritten data fits under `largeobj.write-back-backlog-size`, now or once earlier writes free room | Starts at once, from DRAM | Before its file is written |
+
+Acked data that is not on disk yet never exceeds `largeobj.write-back-backlog-size`. A crash before a write lands loses that object, and so does a failed write after the ack: the key reads as missing and is deleted. The `INFO largeobj` fields `write_back_sets`, `write_back_acks_on_write`, `write_back_staging_sets` and `write_back_backlog_bytes` (section `error_metrics`) count the three paths and the unwritten data.
 
 ## Cross-configuration rules
 
@@ -245,3 +261,7 @@ This section is only in `Tiered` mode.
 | `disk_staging_buffer_exhausted` | `Tiered` disk reads and writes that failed with `ERR disk staging buffer pool exhausted; retry later`, because too many disk operations ran at the same time for the disk staging buffers. |
 | `disk_capacity_exceeded` | Writes that failed because of `largeobj.disk-maxmemory`. |
 | `crc_mismatch` | `BLOB.RDMA_SET` writes rejected because the `CRC` value did not agree. |
+| `write_back_sets` | `largeobj.durable-sets no`: SETs acked before their file was written. |
+| `write_back_acks_on_write` | `largeobj.durable-sets no`: SETs written from DRAM but acked when written, because the unwritten data stayed at `largeobj.write-back-backlog-size`. |
+| `write_back_staging_sets` | `largeobj.durable-sets no`: SETs that took the disk staging path (too big, or no DRAM room). |
+| `write_back_backlog_bytes` | Bytes of SETs acked before their file was written and not written yet. |

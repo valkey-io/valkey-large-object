@@ -261,6 +261,22 @@ fn evict(victims: Vec<(Arc<super::UnevictableOID>, u64)>) -> u64 {
     freed
 }
 
+/// A write-back SET whose background write failed, after its key was acked. Does what an
+/// eviction does for one object: takes the file off the eviction candidates, unlinks it,
+/// credits its disk, and lists the oid so commands read the key as missing until the reaper
+/// deletes it. The caller holds `oid` unevictable, so no eviction has claimed it.
+pub(crate) fn abandon_unwritten(oid: ObjectId, hint: KeyHint) {
+    let disk_bytes = super::eviction_candidates::remove(oid)
+        .expect("largeobj: write-back object lost its eviction-candidate entry");
+    super::reclaim::RECLAIM_LIST.insert(oid, (!hint.key.is_empty()).then_some(hint));
+    if let Some(pool) = super::FD_POOL.get() {
+        pool.remove(oid);
+    }
+    super::get_dram_pool().remove_object(&oid);
+    unlink(oid);
+    decrease_nvme_disk_usage(disk_bytes);
+}
+
 /// Unlink `oid`'s file.
 /// - Returns once it is unlinked, or already gone (`ENOENT`).
 /// - A `transient` error is retried once.
