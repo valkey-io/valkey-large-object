@@ -133,6 +133,46 @@ impl BlockedRequest {
     }
 }
 
+impl BlockedRequest {
+    /// Run `f` on the main thread, on the client's db, and await its result. The main thread
+    /// holds the server lock, so `f` may use any Valkey API. Unlike `lock`, the calling
+    /// worker does not block: a busy main thread rarely releases the lock, and a worker
+    /// waiting for it can run none of its other tasks.
+    pub(crate) async fn on_main_thread<R: Send + 'static>(
+        &self,
+        f: impl FnOnce(&valkey_module::Context) -> R + Send + 'static,
+    ) -> R {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let db = self.db;
+        let job: Box<dyn FnOnce() + Send> = Box::new(move || {
+            // SAFETY: on the main thread, which holds the server lock. A detached
+            // thread-safe context, as `lock` uses, but without taking the lock again.
+            unsafe {
+                let raw_ctx = raw::RedisModule_GetThreadSafeContext.unwrap()(std::ptr::null_mut());
+                raw::RedisModule_SelectDb.unwrap()(raw_ctx, db);
+                let result = f(&valkey_module::Context::new(raw_ctx));
+                raw::RedisModule_FreeThreadSafeContext.unwrap()(raw_ctx);
+                let _ = tx.send(result);
+            }
+        });
+        extern "C" fn run(job: *mut std::os::raw::c_void) {
+            // SAFETY: `job` is the Box leaked below, run exactly once.
+            unsafe { Box::from_raw(job as *mut Box<dyn FnOnce() + Send>)() };
+        }
+        let job = Box::into_raw(Box::new(job)) as *mut std::os::raw::c_void;
+        // SAFETY: EventLoopAddOneShot may be called from any thread; it runs `run(job)` on
+        // the main thread.
+        let added = unsafe { raw::RedisModule_EventLoopAddOneShot.unwrap()(Some(run), job) };
+        assert_eq!(
+            added,
+            raw::REDISMODULE_OK as i32,
+            "largeobj: EventLoopAddOneShot failed"
+        );
+        rx.await
+            .expect("largeobj: a main-thread job was dropped without running")
+    }
+}
+
 impl std::ops::Deref for BlockedRequest {
     type Target = valkey_module::ThreadSafeContext<valkey_module::BlockedClient>;
 
@@ -230,7 +270,7 @@ enum CommitOutcome {
 /// own cleanup/metric/reply on each outcome. On `StaleDiscarded`/`Err` the moved-in
 /// `LoValue` drops here; for NVMe that drops its `ObjectFile` → unlink + budget release.
 fn commit_lo_value(
-    ctx: &valkey_module::ContextGuard,
+    ctx: &valkey_module::Context,
     key_name: &[u8],
     object_id: ObjectId,
     lo_value: LoValue,
@@ -744,19 +784,20 @@ fn cmd_set_dram(
             }
         }
         let lo_value = LoValue::new(object_id, obj_len, crc, None);
-        // Insert and commit under one server-lock hold, so no shrink lands between.
-        let outcome = {
-            let ctx = thread_ctx.lock();
-            if dram_pool.is_segment_draining(buffers[0].segment_idx) {
-                // A shrink took the segment during the transfer.
-                dram_pool.free_n(&buffers);
-                Err(ValkeyError::Str(errors::ERR_SET_VALUE))
-            } else {
-                let obj_ctx = Arc::new(ObjectContext::new_ready(buffers));
-                dram_pool.insert_object(object_id, obj_ctx);
-                commit_lo_value(&ctx, &key_name, object_id, lo_value)
-            }
-        };
+        // Insert and commit on the main thread, so no shrink lands between.
+        let outcome = thread_ctx
+            .on_main_thread(move |ctx| {
+                if dram_pool.is_segment_draining(buffers[0].segment_idx) {
+                    // A shrink took the segment during the transfer.
+                    dram_pool.free_n(&buffers);
+                    Err(ValkeyError::Str(errors::ERR_SET_VALUE))
+                } else {
+                    let obj_ctx = Arc::new(ObjectContext::new_ready(buffers));
+                    dram_pool.insert_object(object_id, obj_ctx);
+                    commit_lo_value(ctx, &key_name, object_id, lo_value)
+                }
+            })
+            .await;
         match outcome {
             Ok(CommitOutcome::ValueSet) => {
                 thread_ctx.reply(VALKEY_OK);
@@ -988,7 +1029,9 @@ async fn cmd_set_tiered_run(
     }
     test_pause_before_finalize().await;
     let lo_value = LoValue::new(object_id, obj_len, crc, Some(object_file));
-    let outcome = commit_lo_value(&thread_ctx.lock(), &key_name, object_id, lo_value);
+    let outcome = thread_ctx
+        .on_main_thread(move |ctx| commit_lo_value(ctx, &key_name, object_id, lo_value))
+        .await;
     match outcome {
         Ok(CommitOutcome::ValueSet) => {
             thread_ctx.reply(VALKEY_OK);
