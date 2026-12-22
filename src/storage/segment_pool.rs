@@ -138,6 +138,18 @@ impl SegmentPool {
             .collect()
     }
 
+    /// `segment_shortfalls` for segment `seg` alone. None if it is gone or draining.
+    pub(super) fn shortfall_in(&self, seg: usize, size: usize) -> Option<usize> {
+        let total: usize = Self::chunk_sizes(size).iter().sum();
+        let st = self.state.read().expect("state lock unavailable");
+        let s = st.slots.get(seg)?.as_ref()?;
+        if s.draining.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        let cur = s.allocated_bytes.load(std::sync::atomic::Ordering::Relaxed);
+        Some((cur + total).saturating_sub(self.segment_size))
+    }
+
     /// Per-chunk aligned sizes: first N-1 are chunk_size, last is trimmed.
     fn chunk_sizes(size: usize) -> Vec<usize> {
         assert!(size > 0, "alloc_exact: size must be > 0");
@@ -557,8 +569,15 @@ impl SegmentPool {
                 })
             })
             .collect();
-        candidates.sort_by_key(|&(_, bytes)| bytes);
-        candidates.truncate(n);
+        // Every SET acked from DRAM and every promotion runs this on the main thread, over
+        // every segment: select the `n` emptiest instead of sorting them all. Ties keep slot
+        // order, as a stable sort by bytes would.
+        let key = |&(i, bytes): &(usize, usize)| (bytes, i);
+        if candidates.len() > n {
+            candidates.select_nth_unstable_by_key(n, key);
+            candidates.truncate(n);
+        }
+        candidates.sort_unstable_by_key(key);
         candidates
     }
 
