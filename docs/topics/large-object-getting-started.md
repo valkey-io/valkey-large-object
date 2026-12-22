@@ -128,6 +128,7 @@ These are log messages that you are most likely to see when the module does not 
 | `largeobj: storage init failed: cannot read disk-dir <dir> XFS geometry: <error>`, or `cannot open disk-dir <dir>: <error>`, or `cannot statfs disk-dir <dir>: <error>` | `Tiered` mode: the module could not read the file system geometry that it needs to count disk use, so it does not load. Make sure that the mount is healthy and that the server can read `largeobj.disk-dir`. |
 | `largeobj: storage init failed: too many segments (DRAM <n>, NVMe <m>). Max 16384 per pool. Increase segment-size or decrease disk-staging-size` | `Tiered` mode: `largeobj.disk-staging-size` divided by `largeobj.segment-size` is more than 16384. Make `largeobj.segment-size` larger or `largeobj.disk-staging-size` smaller. |
 | `IORING_REGISTER_BUFFERS failed: Cannot allocate memory (os error 12)` | `Tiered` mode: the locked-memory limit is too low. Raise `RLIMIT_MEMLOCK` (see [Requirements](#requirements)). |
+| `largeobj: config validation failed: ERR largeobj.fabric-interfaces lists <name> more than once` | `largeobj.fabric-interfaces` names the same domain more than once. List each domain once. |
 | `EFA registration of segment at ... failed (fatal)` | The server aborts, because a segment cannot be registered with the fabric. Raise the locked-memory limit (`ulimit -l`, `LimitMEMLOCK`), or set a lower `largeobj.max-rdma-registered-bytes`. |
 
 If the fabric provider does not start, the module loads and only the TCP commands are available.

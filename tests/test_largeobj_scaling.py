@@ -608,12 +608,17 @@ class TestTieredShrinkReleasesEfaRegisteredSegment(ValkeyLargeObjTestCaseBase):
         assert self.server.verify_string_in_logfile('fabric service 0 rdma address')
 
     @pytest.mark.skip_for_asan
-    @pytest.mark.parametrize('name', ['disk-dir', 'fabric-interfaces'])
-    def test_string_config_rejects_invalid_utf8(self, name):
+    @pytest.mark.parametrize('name, value, error', [
+        ('disk-dir', 'bad\udcffvalue', "Couldn't parse as UTF-8 string"),  # \udcff is the byte 0xff
+        ('fabric-interfaces', 'bad\udcffvalue', "Couldn't parse as UTF-8 string"),
+        ('fabric-interfaces', 'lo,lo', 'fabric-interfaces lists lo more than once'),
+    ])
+    def test_string_config_rejected_at_load(self, name, value, error):
         """A string config set outside the module arguments (as `largeobj.<name>`, the way a
         config file does) that is not valid UTF-8 fails the load. A lossy copy would make the
-        value the module uses differ from what CONFIG GET reports."""
-        testdir = os.path.abspath(os.path.join(self.testdir, f'bad-utf8-{name}'))
+        value the module uses differ from what CONFIG GET reports. A fabric-interfaces value
+        that repeats a domain fails the load too."""
+        testdir = os.path.abspath(os.path.join(self.testdir, f'bad-{name}'))
         os.makedirs(testdir, exist_ok=True)
         data_dir = os.path.join(testdir, 'nvme')
         module_args = TIERED_ARGS.format(data_dir=data_dir)
@@ -623,11 +628,11 @@ class TestTieredShrinkReleasesEfaRegisteredSegment(ValkeyLargeObjTestCaseBase):
             testdir=testdir,
             server_path=self.server.valkey_path,
             args={'loadmodule': f"{os.environ['MODULE_PATH']} {module_args}",
-                  f'largeobj.{name}': 'bad\udcffvalue'},  # \udcff is the byte 0xff
+                  f'largeobj.{name}': value},
             connect_client=False)
         wait_for_true(lambda: server.server.poll() is not None)
         assert server.server.returncode != 0
-        assert server.verify_string_in_logfile("Couldn't parse as UTF-8 string")
+        assert server.verify_string_in_logfile(error)
 
     def test_shrink_releases_efa_registered_expanded_segment(self):
         client = self.server.get_new_client()
