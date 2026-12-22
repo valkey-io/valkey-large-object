@@ -567,7 +567,8 @@ pub fn max_object_size() -> u64 {
 //
 // List of constraints between configs. Each constraint enforces
 // parent >= child when its condition is true, unless it supplies a custom
-// validator predicate.
+// validator predicate. Checks on a single config (chunk-size alignment,
+// duplicate fabric-interfaces) live in validate_all_constraints() itself.
 //
 // At module load (before MODULE_INITIALIZED is set), per-config callbacks skip
 // validation (config processing order is non-deterministic across type categories).
@@ -653,10 +654,10 @@ fn object_fits_segment(segment_size: u64, object_size: u64) -> bool {
     storage::object_fits_segment(segment_size as usize, object_size as usize, chunk_size)
 }
 
-/// Validate all config constraints. Returns the first violated constraint or Ok(()).
-/// Called in initialize() after all configs are finalized, and by
-/// validate_config_constraint() at runtime (CONFIG SET) after the framework has
-/// already stored the new value into the atomic.
+/// Validate the configs: single-config checks first, then the cross-config constraints.
+/// Returns the first error or Ok(()). Called in initialize() after all configs are
+/// finalized, and by validate_config_constraint() at runtime (CONFIG SET) after the
+/// framework has already stored the new value into the atomic.
 pub fn validate_all_constraints() -> Result<(), String> {
     // Chunk i is written as align_up(len) bytes at i * chunk_size, so an
     // unaligned chunk_size makes each write overlap the next chunk.
@@ -664,6 +665,18 @@ pub fn validate_all_constraints() -> Result<(), String> {
         .is_multiple_of(storage::IO_ALIGN)
     {
         return Err(errors::ERR_CHUNK_NOT_ALIGNED.into());
+    }
+    // A repeated domain would register every segment more than once on one device.
+    // fabric-interfaces is immutable, so only check it at load.
+    if !MODULE_INITIALIZED.load(std::sync::atomic::Ordering::Relaxed) {
+        let interfaces = fabric_interfaces();
+        for (index, name) in interfaces.iter().enumerate() {
+            if interfaces[..index].contains(name) {
+                return Err(format!(
+                    "ERR largeobj.fabric-interfaces lists {name} more than once"
+                ));
+            }
+        }
     }
     for constraint in config_constraints() {
         if !(constraint.enforce_condition)() {

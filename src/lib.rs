@@ -142,17 +142,6 @@ fn initialize(ctx: &Context, _args: &[ValkeyString]) -> Status {
         return Status::Err;
     }
 
-    // A repeated domain would register every segment more than once on one device.
-    let interfaces = fabric_interfaces();
-    for (index, name) in interfaces.iter().enumerate() {
-        if interfaces[..index].contains(name) {
-            ctx.log_warning(&format!(
-                "largeobj: fabric-interfaces lists {name} more than once"
-            ));
-            return Status::Err;
-        }
-    }
-
     // Reset disk-dir before use (Tiered mode only; a no-op in Dram, which never
     // touches disk): reclaim any object files a previous run left behind after an
     // unclean exit — a hard crash / SIGKILL never reaches our shutdown handler.
