@@ -575,36 +575,67 @@ impl DRAMPool {
         self.pool.release_all_releasable();
     }
 
-    /// Whether the pool may take another segment. Needs `ctx` (reads server memory), so the
-    /// caller holds the server lock.
-    fn may_expand(&self, ctx: &valkey_module::Context) -> bool {
-        // Server-wide OOM guard: never grow into memory the shrink path would
-        // immediately reclaim. No-op when the server has no maxmemory configured.
-        // Past the EFA registration limit fi_mr_reg fails, which is fatal.
-        !(crate::would_cross_memory_watermark(ctx, self.pool.segment_size as u64)
-            || super::would_exceed_rdma_limit(self.pool.segment_size as u64)
-            || self.pool.segment_counts().0 >= super::MAX_SEGMENTS)
+    /// How many segments, up to `scaling-grow-segments`, one grow may add now. 0 if none.
+    /// Never grows into memory the shrink path would take back at once, so the segments must
+    /// fit under the shrink watermark of `maxmemory` (no ceiling without `maxmemory`). Past the
+    /// EFA registration limit fi_mr_reg fails, which is fatal. Needs `ctx` with the server
+    /// lock held: it reads core's memory ratio.
+    fn grow_size(&self, ctx: &valkey_module::Context) -> usize {
+        let segment_size = self.pool.segment_size as u64;
+        let live = self.pool.segment_counts().0;
+        let mut n = crate::scaling_grow_segments().min(super::MAX_SEGMENTS.saturating_sub(live));
+        let ratio = crate::used_memory_ratio();
+        if ratio > 0.0 {
+            let headroom = crate::scaling_shrink_watermark() - ratio;
+            if headroom <= 0.0 {
+                // The common case while the pool is full: no INFO.
+                return 0;
+            }
+            let fit = (headroom * crate::maxmemory(ctx) as f64) as u64 / segment_size;
+            n = n.min(fit as usize);
+        }
+        while n > 0 && super::would_exceed_rdma_limit(n as u64 * segment_size) {
+            n -= 1;
+        }
+        n
     }
 
     /// Build, register and publish one segment, then clear the `expanding` flag the caller set.
     /// Allocation and `fi_mr_reg` touch no pool state and no Valkey API, so this runs
     /// on any thread while the pool keeps serving; only `publish` takes the pool lock. The
     /// allocator cannot see the segment before it is registered.
-    fn add_segment(&self) {
+    fn add_segments(&self, n: usize) {
         assert!(
             self.expanding.load(Ordering::Acquire),
-            "add_segment: the caller must set `expanding` first"
+            "add_segments: the caller must set `expanding` first"
         );
-        let segment = Segment::new(self.pool.segment_size);
-        // Register the new segment with EFA (fatal on failure — see efa_register_segment).
-        crate::efa_register_segment(segment.slice());
-        // `may_expand` checked `MAX_SEGMENTS`, only one expand runs at a time, and nothing else
-        // adds segments, so the pool cannot have filled up since.
-        self.pool
-            .publish(segment)
-            .expect("add_segment: the pool is at MAX_SEGMENTS, which may_expand ruled out");
-        self.expand_count.fetch_add(1, Ordering::Relaxed);
-        // Rebuild the DRAM ring's fixed-buffer table so the new segment joins the
+        // Each segment is zeroed and EFA-registered on its own thread: both scale with its
+        // size, and the segments share nothing until they are published.
+        let segments: Vec<Segment> = std::thread::scope(|scope| {
+            let builders: Vec<_> = (0..n)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let segment = Segment::new(self.pool.segment_size);
+                        // Fatal on failure, see efa_register_segment.
+                        crate::efa_register_segment(segment.slice());
+                        segment
+                    })
+                })
+                .collect();
+            builders
+                .into_iter()
+                .map(|b| b.join().expect("largeobj: segment builder thread panicked"))
+                .collect()
+        });
+        for segment in segments {
+            // `grow_size` checked `MAX_SEGMENTS` for `n`, only one expand runs at a time,
+            // and nothing else adds segments, so the pool cannot have filled up since.
+            self.pool
+                .publish(segment)
+                .expect("add_segments: the pool is at MAX_SEGMENTS, which grow_size ruled out");
+            self.expand_count.fetch_add(1, Ordering::Relaxed);
+        }
+        // Rebuild the DRAM ring's fixed-buffer table so the new segments join the
         // fixed path (no-op in Dram mode). The rebuild runs on the DRAM poller only;
         // the NVMe ring is untouched and keeps serving.
         super::uring::submit_rebuild(super::uring::PoolType::Dram);
@@ -612,8 +643,8 @@ impl DRAMPool {
         self.pool.notify_space_available();
     }
 
-    /// Grow the pool by one segment in the background and return at once, gated by the
-    /// server-wide `maxmemory` (via `would_cross_memory_watermark`). When the server has no
+    /// Grow the pool in the background and return at once, by as many segments as
+    /// `grow_size` allows under the server-wide `maxmemory`. When the server has no
     /// `maxmemory` configured (0), there is no ceiling and the pool grows on demand — the
     /// same unbounded behavior as core Valkey with `maxmemory 0`.
     ///
@@ -623,14 +654,15 @@ impl DRAMPool {
         // Join the expand that is running. Only an expand that really runs ever sets the
         // flag, so a caller that sees it set can wait for the wake that ends it.
         if !self.expanding.load(Ordering::Acquire) {
-            // may_expand reads server memory: off the main thread that needs the server lock.
-            if !super::nvme::with_server_lock(|ctx| self.may_expand(ctx)) {
+            // grow_size reads core's memory ratio: off the main thread that needs the server lock.
+            let segments = super::nvme::with_server_lock(|ctx| self.grow_size(ctx));
+            if segments == 0 {
                 return false;
             }
             // Lost the race to another caller: that one runs the expand, this one joins it.
             if !self.expanding.swap(true, Ordering::AcqRel) {
-                crate::runtime_handle().spawn_blocking(|| {
-                    super::get_dram_pool().add_segment();
+                crate::runtime_handle().spawn_blocking(move || {
+                    super::get_dram_pool().add_segments(segments);
                 });
             }
         }
@@ -642,12 +674,12 @@ impl DRAMPool {
     /// false, without growing, if the pool may not expand or an expand is already running (not
     /// waited for). Counted in `alloc_wait_count`.
     fn grow_inline(&self, ctx: &valkey_module::Context) -> bool {
-        if !self.may_expand(ctx) || self.expanding.swap(true, Ordering::AcqRel) {
+        if self.grow_size(ctx) == 0 || self.expanding.swap(true, Ordering::AcqRel) {
             return false;
         }
         // This caller stalls for the whole expand.
         self.alloc_wait_count.fetch_add(1, Ordering::Relaxed);
-        self.add_segment();
+        self.add_segments(1);
         true
     }
 

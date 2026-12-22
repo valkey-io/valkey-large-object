@@ -152,6 +152,7 @@ class TestDramReactiveExpand(ValkeyLargeObjTestCaseBase):
             f" direct-io no"
             f" fabric-provider Emulated"
             f" fabric-interfaces lo"
+            f" scaling-grow-segments 1"
         )
 
     def start_target(self, *flags):
@@ -316,7 +317,7 @@ class TestDramServerMaxMemoryCap(ValkeyLargeObjTestCaseBase):
     """Dram mode: expansion is gated by the SERVER maxmemory watermark.
 
     There is no module-local DRAM budget — the pool grows on demand and the
-    only ceiling is Valkey's own `maxmemory` (via would_cross_memory_watermark).
+    only ceiling is Valkey's own `maxmemory` (via used_memory_ratio).
     """
 
     def get_module_args(self, data_dir, direct_io):
@@ -449,7 +450,8 @@ class TestTieredExpand(ValkeyLargeObjTestCaseBase):
 
     def get_module_args(self, data_dir, direct_io):
         # Expand watermark 95: no proactive expand, only the promotion's own.
-        return TIERED_ARGS.format(data_dir=data_dir) + " scaling-expand-watermark 95"
+        return (TIERED_ARGS.format(data_dir=data_dir) + " scaling-expand-watermark 95"
+                + " scaling-grow-segments 1")
 
     def test_tiered_expand_on_promotion(self):
         """Promoting an object that fits no segment expands the pool."""
@@ -502,7 +504,8 @@ class TestTieredShrink(ValkeyLargeObjTestCaseBase):
     def get_module_args(self, data_dir, direct_io):
         # Expand watermark 95: one segment per cached object and no empty
         # segment the shrink could pick instead.
-        return TIERED_ARGS.format(data_dir=data_dir) + " scaling-expand-watermark 95"
+        return (TIERED_ARGS.format(data_dir=data_dir) + " scaling-expand-watermark 95"
+                + " scaling-grow-segments 1")
 
     def _write_and_promote(self, client):
         for key, payload in self.PAYLOADS.items():
@@ -1281,6 +1284,7 @@ class TestTieredRebuildWaitsForPromotion(ValkeyLargeObjTestCaseBase):
     def get_module_args(self, data_dir, direct_io):
         return (TIERED_ARGS.format(data_dir=data_dir)
                 + " scaling-expand-watermark 95"
+                + " scaling-grow-segments 1"
                 + f" test-pause-during-promotion-ms {PROMOTION_PAUSE_SECS * 1000}")
 
     def _start_promotion(self, key):
@@ -1559,3 +1563,36 @@ class TestTieredEvictionManyVictims(TieredBudget):
         assert info['largeobj_evictions'] > 1024
         assert info['largeobj_disk_capacity_exceeded'] == 0
         self.settle(client, self.COUNT - info['largeobj_evictions'] + 1)
+
+
+# ─── Batched grow (scaling-grow-segments) ────────────────────────────────────
+
+class TestGrowSegmentsBatch(ValkeyLargeObjTestCaseBase):
+    """scaling-grow-segments 4: one grow adds four segments, and all of them hold data."""
+
+    def get_module_args(self, data_dir, direct_io):
+        return (
+            f"operating-mode Dram"
+            f" segment-size 1048576"
+            f" max-object-size 983040"
+            f" scaling-poll-ms 60000"
+            f" scaling-grow-segments 4"
+            f" chunk-size 65536"
+            f" bench-mode no"
+            f" direct-io no"
+        )
+
+    def test_one_grow_adds_four_segments(self):
+        client = self.server.get_new_client()
+        payloads = {f'gb_{i}': position_pattern(SEGMENT_FILLING_SIZE, chr(ord('a') + i)) for i in range(5)}
+        for key, payload in list(payloads.items())[:2]:
+            assert client.execute_command('BLOB.TCP_SET', key, payload) == b'OK'
+        info = info_largeobj(client)
+        assert info['largeobj_dram_segments'] == 5
+        assert info['largeobj_dram_scaling_expands'] == 4
+        # The other three new segments take the next SETs without another grow.
+        for key, payload in list(payloads.items())[2:]:
+            assert client.execute_command('BLOB.TCP_SET', key, payload) == b'OK'
+        assert info_largeobj(client)['largeobj_dram_scaling_expands'] == 4
+        for key, payload in payloads.items():
+            assert client.execute_command('BLOB.TCP_GET', key) == payload

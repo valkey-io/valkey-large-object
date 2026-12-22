@@ -111,6 +111,10 @@ pub const MAX_VICTIM_SAMPLE_SIZE: i64 = 64;
 pub const DEFAULT_MAX_CACHED_FDS: i64 = 16_384;
 pub const MIN_MAX_CACHED_FDS: i64 = 0;
 pub const MAX_MAX_CACHED_FDS: i64 = 1_048_576;
+// scaling-grow-segments
+pub const DEFAULT_SCALING_GROW_SEGMENTS: i64 = 4;
+pub const MIN_SCALING_GROW_SEGMENTS: i64 = 1;
+pub const MAX_SCALING_GROW_SEGMENTS: i64 = 64;
 // scaling-expand-watermark
 pub const DEFAULT_SCALING_EXPAND_WATERMARK: i64 = 80; // stored as percent
 pub const MIN_SCALING_EXPAND_WATERMARK: i64 = 50;
@@ -232,6 +236,12 @@ lazy_static::lazy_static! {
     /// the lowest LFU score among samples. The cache holds at most what fits in the
     /// module range; a larger value is clamped with a warning.
     pub static ref CFG_MAX_CACHED_FDS: AtomicI64 = AtomicI64::new(DEFAULT_MAX_CACHED_FDS);
+
+    /// Most DRAM segments one grow adds, built in parallel (fewer when the memory watermark
+    /// or the RDMA registration limit allows fewer). One 1 GiB segment takes about 250 ms
+    /// to zero and EFA-register, so growing one at a time adds about 4 GiB/s, less than a
+    /// GET or SET load that fills the pool can need. Default: 4.
+    pub static ref CFG_SCALING_GROW_SEGMENTS: AtomicI64 = AtomicI64::new(DEFAULT_SCALING_GROW_SEGMENTS);
 
     /// Proactive expand watermark (0.0–1.0). When DRAMPool utilization exceeds this
     /// ratio, a new segment is added ahead of time. Default: 0.80 (80%).
@@ -392,6 +402,10 @@ pub fn bench_mode() -> bool {
     CFG_BENCH_MODE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+pub fn scaling_grow_segments() -> usize {
+    CFG_SCALING_GROW_SEGMENTS.load(std::sync::atomic::Ordering::Relaxed) as usize
+}
+
 pub fn scaling_poll_ms() -> u64 {
     CFG_SCALING_POLL_MS.load(std::sync::atomic::Ordering::Relaxed) as u64
 }
@@ -432,18 +446,27 @@ pub fn scaling_shrink_watermark() -> f64 {
     CFG_SCALING_SHRINK_WATERMARK.load(std::sync::atomic::Ordering::Relaxed) as f64 / 100.0
 }
 
-/// Read the server-wide memory figures from Valkey via `INFO memory`.
-/// Returns `(used_memory, maxmemory)` in bytes. `maxmemory == 0` means the
-/// server has no configured limit (unbounded). This is the SERVER-scoped
-/// signal (all data types + overhead), not the module's own pool usage —
-/// used by both the scaling cron's shrink check and the expand OOM guard so
-/// the two decisions share one source of truth. Must be called on the main
-/// event-loop thread (module API).
-pub fn server_memory(ctx: &Context) -> (u64, u64) {
-    let info = ctx.server_info("memory");
-    let used = info.field_unsigned("used_memory").unwrap_or(0);
-    let maxmemory = info.field_unsigned("maxmemory").unwrap_or(0);
-    (used, maxmemory)
+/// Valkey's own memory ratio: used memory over `maxmemory`, as core computes it to decide
+/// eviction (replica output and AOF buffers are not counted). 0 when no `maxmemory` is set.
+/// Both scaling decisions read this one figure: shrink when it is past the shrink watermark,
+/// grow only while it stays under. Needs the main thread or the server lock: core walks its
+/// replica list.
+pub fn used_memory_ratio() -> f64 {
+    // SAFETY: a module API that takes no arguments; the caller holds the server lock.
+    unsafe {
+        valkey_module::raw::RedisModule_GetUsedMemoryRatio
+            .expect("largeobj: ValkeyModule_GetUsedMemoryRatio unavailable")() as f64
+    }
+}
+
+/// Valkey's `maxmemory` in bytes, from `INFO memory`. Builds the whole section, so callers
+/// read it only when a grow can go ahead, not on every refusal. Not `CONFIG GET`: a
+/// `ValkeyModule_Call` from inside a command (a GET that promotes) crashes core. Needs the
+/// main thread or the server lock.
+pub fn maxmemory(ctx: &Context) -> u64 {
+    ctx.server_info("memory")
+        .field_unsigned("maxmemory")
+        .unwrap_or(0)
 }
 
 /// Whether the server may evict keys: `maxmemory` is set and `maxmemory-policy`
@@ -469,15 +492,6 @@ pub fn tiered_eviction_allowed(ctx: &Context) -> bool {
 /// is 0 (no server limit configured — the caller falls back to allocation
 /// success as the only bound). Used to gate expand so we never grow into
 /// memory the shrink path would immediately try to reclaim.
-pub fn would_cross_memory_watermark(ctx: &Context, extra_bytes: u64) -> bool {
-    let (used, maxmemory) = server_memory(ctx);
-    if maxmemory == 0 {
-        return false;
-    }
-    let ceiling = (maxmemory as f64 * scaling_shrink_watermark()) as u64;
-    used.saturating_add(extra_bytes) >= ceiling
-}
-
 pub fn direct_io() -> bool {
     CFG_DIRECT_IO.load(std::sync::atomic::Ordering::Relaxed)
 }
