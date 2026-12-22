@@ -238,6 +238,18 @@ impl DRAMPool {
         self.pool.alloc_exact(obj_len as usize)
     }
 
+    /// Tiered: allocate `obj_len` without ever waiting. If the pool is full, a grow is
+    /// started in the background and this returns None (the caller uses NVMe). If the pool
+    /// cannot grow, cold cached copies in one segment are reclaimed to make room; that can
+    /// still fail (talc fragmentation, or a racing alloc takes the room), also None.
+    pub fn alloc_without_waiting(&self, obj_len: u64) -> Option<Vec<SegmentBuffer>> {
+        match self.alloc_exact(obj_len) {
+            Some(bufs) => Some(bufs),
+            None if self.grow_in_background() => None,
+            None => self.make_room_for(obj_len as usize),
+        }
+    }
+
     /// Evict objects the `maxmemory-policy` allows until `obj_len` fits. Dram mode. Needs the
     /// server lock: the main thread, or `ThreadSafeContext::lock()`.
     pub fn alloc_exact_evict(
@@ -373,6 +385,16 @@ impl DRAMPool {
         self.pool.rebuild_dense_iovecs()
     }
 
+    /// See `SegmentPool::sparse_updates`.
+    pub fn sparse_updates(&self, in_kernel: &[bool]) -> Vec<(u16, libc::iovec)> {
+        self.pool.sparse_updates(in_kernel)
+    }
+
+    /// See `SegmentPool::mark_sparse_registered`.
+    pub fn mark_sparse_registered(&self, updated: &[(u16, libc::iovec)]) {
+        self.pool.mark_sparse_registered(updated)
+    }
+
     /// See `SegmentPool::io_uring_registered_count`.
     pub fn io_uring_registered_count(&self) -> usize {
         self.pool.io_uring_registered_count()
@@ -475,15 +497,7 @@ impl DRAMPool {
     ) -> Option<std::sync::Arc<super::context::ObjectContext>> {
         // Alloc BEFORE write lock -- talc scan under memory pressure
         // won't block GET readers waiting on get_object().
-        let buffers = match self.alloc_exact(obj_len) {
-            Some(bufs) => bufs,
-            // A grow is running or just started: skip this promotion.
-            None if self.grow_in_background() => return None,
-            // The pool cannot grow: reclaim in one segment and allocate there. That can
-            // still fail (talc fragmentation, or a racing alloc takes the room); then we
-            // skip promotion and the GET is served from NVMe.
-            None => self.make_room_for(obj_len as usize)?,
-        };
+        let buffers = self.alloc_without_waiting(obj_len)?;
         // Atomic check-and-insert under write lock to prevent TOCTOU race
         // (concurrent GETs promoting the same OID simultaneously).
         let mut objects = self

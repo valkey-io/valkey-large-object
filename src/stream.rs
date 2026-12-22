@@ -207,9 +207,10 @@ pub enum Target<'a> {
     /// fi_write each ready chunk to the client (GET EFA).
     EfaWrite { session: Arc<Session> },
     /// io_uring WriteFixed each ready chunk to the NVMe file (SET tiered).
+    /// `pool` backs `buffers`: the staging window, or the DRAM object (write-back flush).
     NvmeWrite {
         buffers: &'a [SegmentBuffer],
-        pool: &'static storage::NVMePool,
+        pool: Pool,
     },
     /// Bytes already landed in the DRAM buffer via the source (SET dram) — no-op.
     DramResident,
@@ -291,14 +292,14 @@ impl Target<'_> {
             Target::NvmeWrite { buffers, pool } => {
                 let buf = &buffers[chunk.buffer_idx];
                 let rx = uring::submit_write(
-                    uring::PoolType::Nvme,
+                    pool.pool_id(),
                     fd.expect("NvmeWrite requires an fd"),
                     uring::UringOp {
-                        iovec_index: pool.iovec_index_for_buf(buf),
-                        buf_ptr: pool.buffer_ptr(buf),
+                        iovec_index: pool.iovec(buf),
+                        buf_ptr: pool.ptr(buf),
                         file_offset: chunk.index as u64 * chunk_size as u64,
                         len: chunk.user_data_len as u64,
-                        use_fixed: pool.is_buf_io_uring_registered(buf),
+                        use_fixed: pool.is_io_uring_registered(buf),
                     },
                 );
                 match rx.await {
@@ -658,8 +659,10 @@ pub async fn run_set(
 ) -> Result<u32, StreamError> {
     // SET pairs a SET source with a SET target; callers guarantee this.
     assert!(
-        matches!(source, Source::EfaRead { .. } | Source::TcpInline { .. })
-            && matches!(target, Target::NvmeWrite { .. } | Target::DramResident),
+        matches!(
+            source,
+            Source::EfaRead { .. } | Source::TcpInline { .. } | Source::DramResident { .. }
+        ) && matches!(target, Target::NvmeWrite { .. } | Target::DramResident),
         "run_set called with a non-SET source/target pairing"
     );
     let (chunk_iter, _target_err) = drive_window(job, chunk_iter, source, target, None).await?;

@@ -317,6 +317,8 @@ valkey_module! {
              ConfigurationFlags::DEFAULT, None, None],
             ["smartlog-poll-secs", &*CFG_SMARTLOG_POLL_SECS, DEFAULT_SMARTLOG_POLL_SECS, MIN_SMARTLOG_POLL_SECS, MAX_SMARTLOG_POLL_SECS,
              ConfigurationFlags::IMMUTABLE, None, None],
+            ["write-back-backlog-size", &*CFG_WRITE_BACK_BACKLOG_SIZE, DEFAULT_WRITE_BACK_BACKLOG_SIZE, MIN_WRITE_BACK_BACKLOG_SIZE, MAX_WRITE_BACK_BACKLOG_SIZE,
+             ConfigurationFlags::IMMUTABLE | ConfigurationFlags::MEMORY, None, None],
             ["scaling-grow-segments", &*CFG_SCALING_GROW_SEGMENTS, DEFAULT_SCALING_GROW_SEGMENTS, MIN_SCALING_GROW_SEGMENTS, MAX_SCALING_GROW_SEGMENTS,
              ConfigurationFlags::DEFAULT, None, None],
             ["scaling-expand-watermark", &*CFG_SCALING_EXPAND_WATERMARK, DEFAULT_SCALING_EXPAND_WATERMARK, MIN_SCALING_EXPAND_WATERMARK, MAX_SCALING_EXPAND_WATERMARK,
@@ -349,6 +351,7 @@ valkey_module! {
             ["test-rdma-fail-partial", &*CFG_TEST_RDMA_FAIL_PARTIAL, false, ConfigurationFlags::HIDDEN | ConfigurationFlags::IMMUTABLE, None],
             ["test-fail-promotion-read", &*CFG_TEST_FAIL_PROMOTION_READ, false, ConfigurationFlags::HIDDEN | ConfigurationFlags::IMMUTABLE, None],
             ["direct-io", &*CFG_DIRECT_IO, true, ConfigurationFlags::IMMUTABLE, None],
+            ["durable-sets", &*CFG_DURABLE_SETS, true, ConfigurationFlags::DEFAULT, None],
             ["enabled", &*CFG_MODULE_ENABLED, DEFAULT_MODULE_ENABLED, ConfigurationFlags::DEFAULT, None],
         ],
         enum: [
