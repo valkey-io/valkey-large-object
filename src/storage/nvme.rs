@@ -497,14 +497,14 @@ pub fn object_disk_len(chunk_iter: &mut super::ChunkIterator) -> u64 {
 /// Read the FileHeader xattr of an NVMe file and validate it against expected
 /// values. Checks version, object_id, len, and CRC; never the key hint, which a
 /// RENAME or MOVE makes stale.
-/// Panics on a missing or corrupt header (unrecoverable on-disk corruption). Panics
-/// on CRC mismatch (serving corrupt data is worse than crashing).
+/// Returns an error when the xattr cannot be read. Panics on a corrupt header
+/// or CRC mismatch (serving corrupt data is worse than crashing).
 pub fn read_and_verify_file_header(
     fd: RawFd,
     expected_object_id: ObjectId,
     expected_len: u64,
     crc32c_expected: Crc,
-) {
+) -> Result<(), super::StorageError> {
     // Sized for the longest header: a smaller buffer fails fgetxattr with ERANGE.
     let mut bytes = [0u8; FILE_HEADER_MAX_LEN];
     // SAFETY: the name is NUL-terminated and `bytes` is valid for `bytes.len()`.
@@ -517,11 +517,10 @@ pub fn read_and_verify_file_header(
         )
     };
     if n < 0 {
-        panic!(
-            "largeobj: file header read error for object {:?}: {}",
-            expected_object_id,
-            std::io::Error::last_os_error()
-        );
+        let code = std::io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EIO);
+        return Err(super::StorageError::IoError { code });
     }
     // A corrupt version or length is unrecoverable on-disk corruption.
     let header = FileHeader::from_bytes(&bytes[..n as usize])
@@ -539,6 +538,7 @@ pub fn read_and_verify_file_header(
             expected_object_id, header.crc32c, crc32c_expected
         );
     }
+    Ok(())
 }
 
 /// Open an NVMe file for writing with O_CREAT|O_TRUNC and optionally O_DIRECT.
