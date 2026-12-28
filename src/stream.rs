@@ -628,12 +628,20 @@ pub async fn run_get(
     );
     if let Some(object_id) = job.object_id {
         // NVMe GET verifies the file header before the data reads.
-        storage::read_and_verify_file_header(
+        let header = storage::read_and_verify_file_header(
             job.fd.expect("GET header read requires an fd"),
             object_id,
             job.obj_len,
             job.crc32c_expected,
         );
+        if header.is_err() {
+            if let Some(p) = progress {
+                p.obj_ctx
+                    .set_promotion_failure(storage::PromotionFailureReason::ReadError);
+                p.dram_pool.remove_object(&p.object_id);
+            }
+            return Err(StreamError::NvmeRead);
+        }
     }
     let (_chunk_iter, target_err) = drive_window(job, chunk_iter, source, target, progress).await?;
     Ok(target_err)
