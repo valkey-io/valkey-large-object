@@ -1045,8 +1045,9 @@ Both are gated by the server ceiling: an expand that would push `used_memory` pa
 so the pool never grows into memory the shrink would immediately take back. With
 `maxmemory = 0` growth is unbounded, as in core Valkey. With a fabric up, an expand
 that would take EFA-registered segment bytes past `max-rdma-registered-bytes` is
-refused the same way, since the EFA device limits how much memory can be registered
-and a failed `fi_mr_reg` is fatal. In Dram mode a refused
+refused the same way, since the EFA device limits how much memory can be registered.
+A grow whose `fi_mr_reg` fails with ENOMEM blocks grows for 30 seconds; any other
+failure is fatal. In Dram mode a refused
 reactive expand sends the `BLOB.TCP_SET` / `BLOB.RDMA_SET` to eviction, and it is rejected (OOM)
 only if eviction is not allowed or frees too little; in Tiered mode the cache stops growing,
 and a promotion that finds no room is skipped (the GET reads NVMe).
