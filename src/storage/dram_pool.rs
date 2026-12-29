@@ -25,8 +25,9 @@
 //! until the scaling cron deletes them. The freed bytes stay in their segments as holes.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::task::Poll;
+use std::time::{Duration, Instant};
 
 use super::cache_policy::{
     now_minutes, sample_victim, OIDIndexedSet, TieredCache, RECLAIM_MAX_SEGMENTS,
@@ -43,6 +44,9 @@ use crate::data_type::ObjectId;
 /// `EVICT_ROUNDS` rounds: a write evicts at most 16 victims, whatever their size.
 const EVICT_BATCH: usize = 8;
 const EVICT_ROUNDS: usize = 2;
+
+/// After a grow's EFA registration runs out of memory, no grow for this long.
+const GROW_RETRY_AFTER: Duration = Duration::from_secs(30);
 
 /// Cached objects plus a per-segment index of the same OIDs, so reclaim can
 /// sample one segment. Both change together, only through `insert`/`remove`.
@@ -121,6 +125,8 @@ pub struct DRAMPool {
     /// True while a grow runs. Only one runs at a time: the RDMA registration limit counts
     /// published segments only, so two concurrent grows could each pass it and together exceed it.
     expanding: AtomicBool,
+    /// When a grow's EFA registration last ran out of memory.
+    grow_failed_at: Mutex<Option<Instant>>,
     /// Admission filter and cache stats. `Some` in Tiered mode, `None` in Dram
     /// mode where the DRAMPool is the data, not a cache.
     pub cache: Option<TieredCache>,
@@ -135,6 +141,7 @@ impl DRAMPool {
             alloc_wait_count: AtomicU64::new(0),
             shrink_count: AtomicU64::new(0),
             expanding: AtomicBool::new(false),
+            grow_failed_at: Mutex::new(None),
             cache,
         }
     }
@@ -580,24 +587,48 @@ impl DRAMPool {
     fn may_expand(&self, ctx: &valkey_module::Context) -> bool {
         // Server-wide OOM guard: never grow into memory the shrink path would
         // immediately reclaim. No-op when the server has no maxmemory configured.
-        // Past the EFA registration limit fi_mr_reg fails, which is fatal.
+        // Past the EFA registration limit fi_mr_reg fails.
         !(crate::would_cross_memory_watermark(ctx, self.pool.segment_size as u64)
             || super::would_exceed_rdma_limit(self.pool.segment_size as u64)
-            || self.pool.segment_counts().0 >= super::MAX_SEGMENTS)
+            || self.pool.segment_counts().0 >= super::MAX_SEGMENTS
+            || self
+                .grow_failed_at
+                .lock()
+                .expect("DRAMPool.grow_failed_at lock unavailable")
+                .is_some_and(|t| t.elapsed() < GROW_RETRY_AFTER))
     }
 
     /// Build, register and publish one segment, then clear the `expanding` flag the caller set.
     /// Allocation and `fi_mr_reg` touch no pool state and no Valkey API, so this runs
     /// on any thread while the pool keeps serving; only `publish` takes the pool lock. The
-    /// allocator cannot see the segment before it is registered.
+    /// allocator cannot see the segment before it is registered. Does not grow when EFA
+    /// registration runs out of memory; any other registration error is fatal.
     fn add_segment(&self) {
         assert!(
             self.expanding.load(Ordering::Acquire),
             "add_segment: the caller must set `expanding` first"
         );
         let segment = Segment::new(self.pool.segment_size);
-        // Register the new segment with EFA (fatal on failure — see efa_register_segment).
-        crate::efa_register_segment(segment.slice());
+        if let Err(e) = crate::efa_register_segment(segment.slice()) {
+            // dma-libfabric reports the libfabric code only at the end of its message.
+            if !e.ends_with(&format!("({})", -libc::ENOMEM)) {
+                panic!(
+                    "largeobj: EFA registration of segment at {:p} failed (fatal): {e}",
+                    segment.slice().as_ptr()
+                );
+            }
+            valkey_module::logging::log_warning(format!(
+                "largeobj: DRAM pool will not grow for {}s, EFA registration out of memory: {e}",
+                GROW_RETRY_AFTER.as_secs()
+            ));
+            *self
+                .grow_failed_at
+                .lock()
+                .expect("DRAMPool.grow_failed_at lock unavailable") = Some(Instant::now());
+            self.expanding.store(false, Ordering::Release);
+            self.pool.notify_space_available();
+            return;
+        }
         // `may_expand` checked `MAX_SEGMENTS`, only one expand runs at a time, and nothing else
         // adds segments, so the pool cannot have filled up since.
         self.pool

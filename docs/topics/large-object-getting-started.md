@@ -129,6 +129,7 @@ These are log messages that you are most likely to see when the module does not 
 | `largeobj: storage init failed: too many segments (DRAM <n>, NVMe <m>). Max 16384 per pool. Increase segment-size or decrease disk-staging-size` | `Tiered` mode: `largeobj.disk-staging-size` divided by `largeobj.segment-size` is more than 16384. Make `largeobj.segment-size` larger or `largeobj.disk-staging-size` smaller. |
 | `IORING_REGISTER_BUFFERS failed: Cannot allocate memory (os error 12)` | `Tiered` mode: the locked-memory limit is too low. Raise `RLIMIT_MEMLOCK` (see [Requirements](#requirements)). |
 | `EFA registration of segment at ... failed (fatal)` | The server aborts, because a segment cannot be registered with the fabric. Raise the locked-memory limit (`ulimit -l`, `LimitMEMLOCK`), or set a lower `largeobj.max-rdma-registered-bytes`. |
+| `DRAM pool will not grow for 30s, EFA registration out of memory` | Registering a new segment ran out of memory, so the DRAM pool keeps its current size for 30 seconds, then tries again. Raise the locked-memory limit or the container's memory limit, or set a lower `largeobj.max-rdma-registered-bytes`. |
 
 If the fabric provider does not start, the module loads and only the TCP commands are available.
 The server log then shows `largeobj: fabric unavailable, RDMA path disabled`.

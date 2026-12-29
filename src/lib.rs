@@ -83,20 +83,13 @@ pub fn is_main_thread() -> bool {
 
 // ─── EFA Registration Helpers ────────────────────────────────────────────────
 
-/// Register an expanded segment's memory with EFA, if a fabric is up (no-op otherwise). The
-/// Register a segment with EFA on every fabric service; no-op when no fabric is up. A failure is
-/// fatal and panics: an unregistered segment can't be served over EFA (the per-transfer fallback
-/// fails the same way) and the failure isn't transient, so a retry won't help. Single owner of
-/// this fatal-on-failure policy — startup and `add_segment` both call it.
-pub fn efa_register_segment(slice: &'static [u8]) {
-    let Some(fabric) = transport::fabric::fabric() else {
-        return; // TCP-only: no fabric, nothing to register.
-    };
-    if let Err(e) = fabric.register_segment(slice) {
-        panic!(
-            "largeobj: EFA registration of segment at {:p} failed (fatal): {e}",
-            slice.as_ptr()
-        );
+/// Register a segment with EFA on every fabric service; Ok when no fabric is up. An
+/// unregistered segment can't be served over EFA, so startup aborts on any error and
+/// `add_segment` aborts on any error but ENOMEM.
+pub fn efa_register_segment(slice: &'static [u8]) -> Result<(), String> {
+    match transport::fabric::fabric() {
+        Some(fabric) => fabric.register_segment(slice),
+        None => Ok(()), // TCP-only: no fabric, nothing to register.
     }
 }
 
@@ -205,9 +198,14 @@ fn initialize(ctx: &Context, _args: &[ValkeyString]) -> Status {
     // Commit BEFORE registering: efa_register_segment reads the committed global fabric.
     transport::commit(fabric);
 
-    // Register every startup segment with EFA (fatal on failure — see efa_register_segment).
+    // Register every startup segment with EFA (fatal on any failure).
     for segment in storage::all_segment_slices() {
-        efa_register_segment(segment);
+        if let Err(e) = efa_register_segment(segment) {
+            panic!(
+                "largeobj: EFA registration of segment at {:p} failed (fatal): {e}",
+                segment.as_ptr()
+            );
+        }
     }
 
     // All init succeeded — commit runtime to OnceLock.
