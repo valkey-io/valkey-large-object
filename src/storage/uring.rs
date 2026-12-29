@@ -13,7 +13,7 @@ use std::os::unix::io::RawFd;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{bounded, Receiver, Sender};
 use tokio::sync::oneshot;
@@ -307,7 +307,6 @@ impl UringEngine {
         let mut pending: HashMap<u64, PendingOp> = HashMap::new();
         let mut next_token: u64 = 1;
         let mut channel_alive = true;
-        let mut submit_error: Option<i32> = None;
         // When the pending rebuild was requested, for its log line.
         let mut rebuild_requested: Option<Instant> = None;
         loop {
@@ -357,10 +356,6 @@ impl UringEngine {
                 break;
             }
             // Phase 1: Drain channel → build SQEs.
-            // Track which tokens belong to this batch so Phase 3b only errors
-            // ops from this batch, not in-flight ops from previous iterations
-            // whose buffers the kernel may still be accessing.
-            let batch_start_token = next_token;
             let mut batch = 0;
             while batch < 64 {
                 // If nothing is pending and this is the first iteration, block until
@@ -522,11 +517,10 @@ impl UringEngine {
                         {
                             break;
                         }
-                        // Kernel can't allocate internal resources. Not self-resolving —
-                        // reaping CQEs won't free the right memory. Flag it; Phase 3
-                        // will error all remaining pending ops after reaping what it can.
+                        // The kernel took no SQEs, so they stay queued and the next loop
+                        // resubmits them. Erroring them would free iovecs and buffers they use.
                         Err(ref e) if e.raw_os_error() == Some(libc::ENOMEM) => {
-                            submit_error = Some(libc::ENOMEM);
+                            thread::sleep(Duration::from_millis(1));
                             break;
                         }
                         // Unrecoverable: EFAULT (bad pointer), EINVAL (bad SQE),
@@ -571,22 +565,6 @@ impl UringEngine {
                                 let _ = tx.send(Err(StorageError::IoError { code: libc::EIO }));
                             }
                         }
-                    }
-                }
-            }
-            // Phase 3b: If submit failed fatally (ENOMEM), error ops from this
-            // batch only. In-flight ops from previous iterations stay in pending —
-            // their buffers are still being accessed by the kernel via DMA, and
-            // erroring them would let callers free buffers mid-I/O (corruption).
-            if let Some(code) = submit_error.take() {
-                let batch_tokens: Vec<u64> = pending
-                    .keys()
-                    .filter(|&&t| t >= batch_start_token)
-                    .copied()
-                    .collect();
-                for token in batch_tokens {
-                    if let Some(op) = pending.remove(&token) {
-                        op.send_error(code);
                     }
                 }
             }
