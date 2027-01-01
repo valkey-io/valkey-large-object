@@ -2,7 +2,9 @@ import glob
 import os
 import shutil
 import pytest
-from valkey_largeobj_test_case import DISK_DIR_MARKER, ValkeyLargeObjTestCaseBase, position_pattern
+from valkey_largeobj_test_case import (
+    DISK_DIR_FORMAT_VERSION, DISK_DIR_MARKER, ValkeyLargeObjTestCaseBase, position_pattern,
+)
 from valkeytestframework.util.waiters import wait_for_equal, wait_for_true
 
 
@@ -20,7 +22,7 @@ class TestLargeObjCleanup(ValkeyLargeObjTestCaseBase):
     never blocks startup or shutdown:
 
     - graceful shutdown leaves object files in place;
-    - startup moves each shard dir in ``disk-dir`` into ``disk-dir/previous-run/``
+    - startup moves each shard dir (``vlo-XXXX``) in ``disk-dir`` into ``disk-dir/vlo-previous-run/``
       under the next free number (one rename per shard; what earlier runs' unfinished
       cleanups left there stays), charges what it holds against ``disk-maxmemory``, and
       deletes it in the background — or inline, before any eviction, when a SET needs
@@ -55,25 +57,27 @@ class TestLargeObjCleanup(ValkeyLargeObjTestCaseBase):
     def test_startup_deletes_orphaned_files(self):
         """Startup deletes what crashed runs left in their shards; other files survive.
 
-        Plant files while the server is down: in a shard, in ``previous-run/`` from two
+        Plant files while the server is down: in a shard, in ``vlo-previous-run/`` from two
         earlier runs that crashed mid-cleanup, and ones that are not the module's (kept):
-        loose in disk-dir, in a dir named like a shard, in a shard, and in testdir.
+        loose in disk-dir, in dirs named like a shard without its ``vlo-`` prefix, in a shard,
+        and in testdir.
         """
         self.server.exit(cleanup=False)
         assert self._object_files() == [], "no object files expected before planting"
 
         planted = [
-            os.path.join(self.data_dir, "0001", "0000000000000001.dat"),
-            os.path.join(self.data_dir, "previous-run", "0", "0000000000000002.dat"),
-            os.path.join(self.data_dir, "previous-run", "1", "0000000000000003.dat"),
+            os.path.join(self.data_dir, "vlo-0001", "0000000000000001.dat"),
+            os.path.join(self.data_dir, "vlo-previous-run", "0", "0000000000000002.dat"),
+            os.path.join(self.data_dir, "vlo-previous-run", "1", "0000000000000003.dat"),
         ]
         kept = [
             os.path.join(self.data_dir, "000000000000dead.dat"),
             os.path.join(self.data_dir, "not-a-normal-name"),
             os.path.join(self.data_dir, "deadbeef", "0000000000000004.dat"),
+            os.path.join(self.data_dir, "2026", "0000000000000005.dat"),
             os.path.join(self.testdir, "keepme.txt"),
         ]
-        in_shard = os.path.join(self.data_dir, "0002", "keep.txt")
+        in_shard = os.path.join(self.data_dir, "vlo-0002", "keep.txt")
         for path in planted + kept + [in_shard]:
             os.makedirs(os.path.dirname(path), exist_ok=True)
             with open(path, "wb") as f:
@@ -93,10 +97,11 @@ class TestLargeObjCleanup(ValkeyLargeObjTestCaseBase):
         for path in kept:
             assert os.path.exists(path), f"file the module did not create was deleted: {path}"
             os.remove(path)  # disk-dir is shared with the tests that follow
-        # The shard holding it was moved, and is all that is left of previous-run/.
-        assert len(glob.glob(os.path.join(self.data_dir, "previous-run", "*", "keep.txt"))) == 1
-        shutil.rmtree(os.path.join(self.data_dir, "previous-run"))
+        # The shard holding it was moved, and is all that is left of vlo-previous-run/.
+        assert len(glob.glob(os.path.join(self.data_dir, "vlo-previous-run", "*", "keep.txt"))) == 1
+        shutil.rmtree(os.path.join(self.data_dir, "vlo-previous-run"))
         os.rmdir(os.path.join(self.data_dir, "deadbeef"))
+        os.rmdir(os.path.join(self.data_dir, "2026"))
         assert self._object_files() == [planted[0]], "only this run's object remains"
         assert client.execute_command("BLOB.TCP_GET", "k") == position_pattern(4096, "K")
 
@@ -112,7 +117,9 @@ class TestLargeObjCleanup(ValkeyLargeObjTestCaseBase):
         client = self.server.get_new_client()
         wait_previous_run_deleted(client)
         assert self._object_files() == [], "object files lingered across restart"
-        assert os.path.exists(os.path.join(self.data_dir, DISK_DIR_MARKER))
+        # The marker holds the disk-dir format version.
+        with open(os.path.join(self.data_dir, DISK_DIR_MARKER)) as f:
+            assert f.read() == f"{DISK_DIR_FORMAT_VERSION}\n"
         # A fresh server can still serve new writes.
         assert client.execute_command("BLOB.TCP_SET", "after", position_pattern(4096, "Q")) == b"OK"
         assert len(self._object_files()) == 1
@@ -125,7 +132,7 @@ class TestLargeObjCleanup(ValkeyLargeObjTestCaseBase):
         is touched, even files named like the module's."""
         testdir = os.path.abspath(os.path.join(self.testdir, 'unmarked'))
         disk_dir = os.path.join(testdir, 'nvme')
-        user_file = os.path.join(disk_dir, '0000', '0000000000000001.dat')
+        user_file = os.path.join(disk_dir, 'vlo-0000', '0000000000000001.dat')
         os.makedirs(os.path.dirname(user_file), exist_ok=True)
         with open(user_file, 'wb') as f:
             f.write(b'user data')
@@ -137,7 +144,7 @@ class TestLargeObjCleanup(ValkeyLargeObjTestCaseBase):
         wait_for_true(lambda: server.server.poll() is not None)
         assert server.server.returncode != 0
         assert server.verify_string_in_logfile(f'has no {DISK_DIR_MARKER} file')
-        assert os.listdir(disk_dir) == ['0000']
+        assert os.listdir(disk_dir) == ['vlo-0000']
         with open(user_file, 'rb') as f:
             assert f.read() == b'user data'
 
@@ -159,7 +166,7 @@ class TestLargeObjCleanupUnderPressure(ValkeyLargeObjTestCaseBase):
         # Many small files in an old shard, so the background cleanup takes a while. The
         # startup charge (statvfs: the whole test filesystem) is far above
         # disk-maxmemory, so until they are all deleted every SET must delete inline.
-        shard = os.path.join(self.data_dir, "0003")
+        shard = os.path.join(self.data_dir, "vlo-0003")
         os.makedirs(shard, exist_ok=True)
         payload = b"g" * 8192
         for i in range(self.PREVIOUS_RUN_FILES):

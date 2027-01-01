@@ -41,9 +41,14 @@ A lower `largeobj.max-object-size` does not change objects that are already stor
 
 ## Disk directory
 
-> **Warning:** In `Tiered` mode, the module deletes the `largeobj.disk-dir` directory and all its contents at startup and at shutdown, then creates it again, empty.
-> Set `largeobj.disk-dir` to a new, empty directory that only this module uses, below the mount point (for example `/mnt/nvme/largeobj`).
-> Never use a directory that has other data, or a mount point.
+> **Note:** In `Tiered` mode, the module only uses a `largeobj.disk-dir` that is new or empty, or that it used before.
+> It writes a `.valkey-large-object` file in it, and does not load if the directory has other files but not that one, so it never deletes data it did not write.
+> Set `largeobj.disk-dir` to a directory that only this module uses (for example `/mnt/nvme/largeobj`).
+
+The module keeps object files in shard subdirectories (`vlo-0000`, `vlo-0001`, ...).
+At startup, it moves the shard subdirectories that the previous run left into `largeobj.disk-dir/vlo-previous-run/` and deletes them in the background.
+Other entries in `largeobj.disk-dir` are left in place and logged.
+Shutdown deletes nothing.
 
 ## Configuration parameters
 
@@ -53,7 +58,7 @@ For the full list, see the [module repository](https://github.com/valkey-io/valk
 | Name | Type | Default | Range | Mutable | Description |
 |:-----|:-----|:--------|:------|:--------|:------------|
 | `largeobj.operating-mode` | enum | `Dram` | `Dram`, `Tiered` | No | `Dram`: objects are in DRAM only. `Tiered`: objects are on NVMe and DRAM is a read cache. |
-| `largeobj.disk-dir` | string | `""` | - | No | Directory for object files. Necessary in `Tiered` mode. Must be on XFS, the only supported file system, with `O_DIRECT` and user extended attributes, and a writable parent. **Deleted at startup and shutdown: see [Disk directory](#disk-directory).** |
+| `largeobj.disk-dir` | string | `""` | - | No | Directory for object files. Necessary in `Tiered` mode. Must be on XFS, the only supported file system, with `O_DIRECT` and user extended attributes, and write access. **Must be new or empty on first use: see [Disk directory](#disk-directory).** |
 | `largeobj.disk-dir-shards` | integer | `1024` | 1 to 65536 | No | `Tiered`: number of subdirectories of `largeobj.disk-dir` for the object files. More subdirectories let file creates and deletes run in parallel. |
 | `largeobj.segment-size` | memory | `1gb` | 1mb to 1gb | No | Size of each DRAM pool segment and disk staging segment. Must be at least two times `largeobj.chunk-size`. The pool grows in segments; in `Tiered` mode it also shrinks. Each pool has at most 16384 segments: the DRAM pool stops at 16384 x `largeobj.segment-size`, and `largeobj.disk-staging-size` / `largeobj.segment-size` must not be more than 16384. |
 | `largeobj.disk-staging-size` | memory | `1gb` | 1mb to 2^63-1 | No | `Tiered`: total size of the DRAM staging buffers for disk I/O. |

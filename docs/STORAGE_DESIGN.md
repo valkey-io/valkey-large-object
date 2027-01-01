@@ -422,7 +422,7 @@ struct StreamingContext {
 ### 6.3 NVMe File Reference
 
 Each object version is one file, named directly from its `ObjectId` under the
-configured `disk-dir`: `{disk-dir}/{oid % disk-dir-shards:04x}/{oid:016x}.dat` (via
+configured `disk-dir`: `{disk-dir}/vlo-{oid % disk-dir-shards:04x}/{oid:016x}.dat` (via
 `ObjectId::file_path`). `disk-dir` is the module-owned directory; its
 `disk-dir-shards` subdirectories (default 1024) are created at
 startup. Every create and unlink
@@ -436,14 +436,15 @@ and the fd is managed separately by the FdPool (§6.4).
 (after any shutdown or crash) is deleted without blocking startup, whose cost would
 otherwise grow with the data on disk; OIDs restart at 1, so its paths would collide with
 this run's. Before the shards are created, `move_previous_run` renames each shard dir
-(`{shard:04x}`) into `disk-dir/previous-run/` under the next free number: one rename per
-shard. A cleanup cut short by a crash or restart leaves `previous-run/` partly deleted; the
-next startup numbers its shards after what is there, so leftovers of any number of runs are
-in one directory, two levels deep (`previous-run/<n>/<oid>.dat`), and deleted in one walk.
+(`vlo-{shard:04x}`) into `disk-dir/vlo-previous-run/` under the next free number: one rename
+per shard. The `vlo-` prefix is intended to keep the naming unique. A cleanup cut short by a crash or restart leaves
+`vlo-previous-run/` partly deleted; the next startup numbers its shards after what is there, so
+leftovers of any number of runs are in one directory, two levels deep
+(`vlo-previous-run/<n>/<oid>.dat`), and deleted in one walk.
 Startup refuses a non-empty `disk-dir` without the module's `.valkey-large-object`
 marker, and marks an empty one. Entries of `disk-dir` that are not shard dirs are left in
 place and logged. Once init succeeds, one tokio blocking task (`delete_previous_run_file`
-in a loop) deletes the object files (`{oid:016x}.dat`) in `previous-run/`, then removes the
+in a loop) deletes the object files (`{oid:016x}.dat`) in `vlo-previous-run/`, then removes the
 emptied dirs: anything else, even in a shard dir, is left in place. Until then the space it
 holds is charged against `disk-maxmemory` (§9.3): what `statvfs` reports used at startup,
 before this run writes, at most `disk-maxmemory`; lowered by each deleted file's blocks; zeroed when the walk ends, which also drops what the filesystem holds for
@@ -563,7 +564,7 @@ Example: 50MB object cached in DRAMPool (long-lived). NVMePool would look the sa
 Valkey keyspace                Module internals
 ──────────────                 ────────────────
 key "obj-A"
-  └─ LoValue {oid=42,         fd_pool.get_or_open(42) → Arc<ObjectFd> → {disk-dir}/002a/000000000000002a.dat (50MB)
+  └─ LoValue {oid=42,         fd_pool.get_or_open(42) → Arc<ObjectFd> → {disk-dir}/vlo-002a/000000000000002a.dat (50MB)
        len=50MB,                                                ▲
        crc32c=0xAB12}                                           │  N buffers : 1 file
                                                                 │  (parallel ReadFixed/WriteFixed
@@ -608,7 +609,7 @@ Each object is one contiguous file on NVMe regardless of size:
 
 ```
 Object "key123" (10GB):
-  NVMe: {disk-dir}/002a/000000000000002a.dat   (10GB file, XFS extent-allocated)
+  NVMe: {disk-dir}/vlo-002a/000000000000002a.dat   (10GB file, XFS extent-allocated)
   LoValue: {oid=42, len=10GB, crc32c=0xAB12}
 ```
 
@@ -1431,7 +1432,7 @@ Note: DRAM-only mode has no "miss" — all objects live in DRAMPool. A GET on a 
 | NVMe disk-usage counter | `AtomicU64` (NVME_DISK_USAGE) | lock-free atomic | Tokio (reserve on SET/COPY), any thread (decrement on ObjectFile::Drop / error rollback) |
 | Segment registry | `Mutex<SegmentState { slots: Vec<Option<Segment>> }>` (per pool) | Mutex | All threads take it briefly to reach a segment (alloc picker, free, buffer_ptr, iovec lookup). Slots are mutated by publish (the expand's last step, on any thread) and by release (main thread); the Tiered DRAM ring's poller rewrites `iovecs` and each segment's `iovec_index` during a rebuild (§8.6). Each segment's `refcount`/`allocated_bytes`/`draining` are atomics; its talc is a separate per-segment Mutex. |
 | Reclaim list | `RECLAIM_LIST: LazyLock<ReclaimList>` (`HashSet<ObjectId>` behind a `Mutex`) | Mutex | Main (add on eviction; `contains` on BLOB.TCP_GET/BLOB.RDMA_GET/INFO/COPY; cron scan + remove; INFO), BIO (`lo_free` → `remove_object` removes), tokio (refused EFA commit → `remove_object`). Lock order: reclaim list before `DRAMPool.objects`. All readers run on the main thread, so a RwLock would buy nothing. |
-| Previous-run cleanup | `reclaim::PREVIOUS_RUN_WALK` (`Mutex<Option<(PathBuf, Files)>>`: `previous-run/` and the two-level walk of its files) + `PREVIOUS_RUN_BYTES: AtomicU64` | Mutex (held to take and unlink each file) | The cleanup task (a tokio blocking thread), and any thread whose reserve does not fit (tokio, main on COPY). Each file is handed out once. |
+| Previous-run cleanup | `reclaim::PREVIOUS_RUN_WALK` (`Mutex<Option<(PathBuf, Files)>>`: `vlo-previous-run/` and the two-level walk of its files) + `PREVIOUS_RUN_BYTES: AtomicU64` | Mutex (held to take and unlink each file) | The cleanup task (a tokio blocking thread), and any thread whose reserve does not fit (tokio, main on COPY). Each file is handed out once. |
 | Reclaim scan cursor | `thread_local! RECLAIM_SCAN` (db + `KeysCursor`) | none (main thread only) | Scaling cron |
 
 **Why RwLock for DRAMPool HashMap and FdPool:** GET hit is the hot path — main thread reads frequently. RwLock allows parallel reads. Writes (promotion insert from tokio, remove from main on free callback) are infrequent and take exclusive lock briefly.

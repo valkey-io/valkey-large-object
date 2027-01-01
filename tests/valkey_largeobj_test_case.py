@@ -102,6 +102,8 @@ ORDER_SEGMENT_SIZE = 64 * MIB
 
 # Written by the module in the disk-dir it uses.
 DISK_DIR_MARKER = ".valkey-large-object"
+# The disk-dir layout version the marker holds (`DISK_DIR_FORMAT_VERSION` in reclaim.rs).
+DISK_DIR_FORMAT_VERSION = 1
 
 
 def chunk_order_module_args(data_dir, direct_io, max_promote_size):

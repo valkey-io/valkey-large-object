@@ -143,7 +143,8 @@ fn initialize(ctx: &Context, _args: &[ValkeyString]) -> Status {
     }
 
     // Move the previous run's shard dirs out of the way before `storage::init` creates fresh
-    // ones (Tiered mode). If that fails, refuse to load rather than start dirty.
+    // ones (Tiered mode). If the move fails, refuse to load rather than start on top of the
+    // previous run's files.
     let previous_run_bytes = match storage::reclaim::move_previous_run(mode, &dir) {
         Ok(bytes) => bytes,
         Err(e) => {
@@ -214,7 +215,7 @@ fn initialize(ctx: &Context, _args: &[ValkeyString]) -> Status {
         panic!("Runtime already initialized");
     }
 
-    // Delete them while serving, now that init succeeded.
+    // Delete the previous run's files while serving, now that init succeeded.
     if previous_run_bytes > 0 {
         ctx.log_notice(&format!(
             "largeobj: deleting the previous run's files in {dir} in the background \

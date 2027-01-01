@@ -85,9 +85,9 @@ See [Memory and eviction](large-object-configuration.md#memory-and-eviction).
 
 ### Tiered mode
 
-> **Warning:** In `Tiered` mode, the module deletes the `largeobj.disk-dir` directory and all its contents at startup and at shutdown, then creates it again, empty.
-> Set `largeobj.disk-dir` to a new, empty directory that only this module uses, below the mount point (for example `/mnt/nvme/largeobj`).
-> Never use a directory that has other data, or a mount point.
+> **Note:** In `Tiered` mode, the module only uses a `largeobj.disk-dir` that is new or empty, or that it used before.
+> It writes a `.valkey-large-object` file in it, and does not load if the directory has other files but not that one, so it never deletes data it did not write.
+> Set `largeobj.disk-dir` to a directory that only this module uses (for example `/mnt/nvme/largeobj`).
 
 This example stores objects on NVMe in `/mnt/nvme/largeobj` and uses DRAM as a read cache.
 It uses 64MB segments, a 32MB maximum object size and promotion size, a 10GB disk limit, and 64MB of disk staging buffers.
@@ -120,9 +120,9 @@ These are log messages that you are most likely to see when the module does not 
 | ``libfabric.so.1: version `FABRIC_1.8' not found`` | An older libfabric is loaded at run time. Set `LD_LIBRARY_PATH` to the `lib` directory of libfabric 2.0 or later. |
 | `fatal error: fi_collective.h: No such file or directory` (at build time) | The libfabric that `pkg-config` finds is older than 2.0. Set `PKG_CONFIG_PATH` to a newer libfabric. |
 | `largeobj.segment-size is insufficient for largeobj.max-object-size` or `largeobj.max-promote-size` | See [Cross-configuration rules](large-object-configuration.md#cross-configuration-rules). |
-| `largeobj: startup failed to reset disk-dir <dir>: Device or resource busy (os error 16); aborting module load` | `Tiered` mode: `largeobj.disk-dir` is a mount point. The module deletes the contents of the mounted file system, then cannot remove the mount point. Use a dedicated subdirectory of the mount for `largeobj.disk-dir`. |
-| `largeobj: startup failed to reset disk-dir <dir>: <error>; aborting module load`, with an error such as `Permission denied` or `Read-only file system` | `Tiered` mode: the module deletes and creates `largeobj.disk-dir` at startup, and it could not. Make the parent directory of `largeobj.disk-dir` and the file system writable by the server user. |
-| `largeobj: startup failed to reset disk-dir : disk-dir is required in Tiered operating mode; aborting module load` | `Tiered` mode: `largeobj.disk-dir` is not set. Set `largeobj.disk-dir` to a directory on the disk. |
+| `largeobj: cannot use disk-dir <dir>: not empty and has no .valkey-large-object file, so it is not the module's; aborting module load` | `Tiered` mode: `largeobj.disk-dir` has files the module did not write, and the module did not change them. Set `largeobj.disk-dir` to a new or empty directory. A directory that an earlier version of the module left after a crash also stops here: empty it. |
+| `largeobj: cannot use disk-dir <dir>: <error>; aborting module load`, with an error such as `Permission denied` or `Read-only file system` | `Tiered` mode: the module could not create `largeobj.disk-dir` or write in it. Make it, or its parent if it does not exist, writable by the server user. |
+| `largeobj: cannot use disk-dir : disk-dir is required in Tiered operating mode; aborting module load` | `Tiered` mode: `largeobj.disk-dir` is not set. Set `largeobj.disk-dir` to a directory on the disk. |
 | `largeobj: storage init failed: failed to create disk-dir shards under <dir>: <error>` | `Tiered` mode: the module could not create the `largeobj.disk-dir-shards` subdirectories, for example because the file system is full or read-only. Free space or fix the mount. |
 | `largeobj: storage init failed: disk-dir <dir> has a block size of <N> B, which does not divide the 4096 B I/O alignment; ...` | `Tiered` mode: the file system block size does not divide 4096, for example 64KB blocks. The module cannot count disk use exactly, so it does not load. Put `largeobj.disk-dir` on a file system with a block size of 4096 B or less. |
 | `largeobj: storage init failed: cannot read disk-dir <dir> XFS geometry: <error>`, or `cannot open disk-dir <dir>: <error>`, or `cannot statfs disk-dir <dir>: <error>` | `Tiered` mode: the module could not read the file system geometry that it needs to count disk use, so it does not load. Make sure that the mount is healthy and that the server can read `largeobj.disk-dir`. |
@@ -253,7 +253,7 @@ You cannot unload the module with `MODULE UNLOAD`, because it registers a data t
 To remove the module, stop the server and start it again without the module.
 
 All large objects are lost when the server stops (see [Persistence behavior](large-object.md#persistence-behavior)).
-In `Tiered` mode, the module deletes `largeobj.disk-dir` at shutdown, or at the next startup after the server stops unexpectedly (see [Disk directory](large-object-configuration.md#disk-directory)).
+In `Tiered` mode, the module deletes the previous run's object files in the background at the next startup (see [Disk directory](large-object-configuration.md#disk-directory)).
 
 ## Next steps
 
