@@ -7,6 +7,7 @@ import threading
 import pytest
 from valkey import ResponseError, Valkey
 from valkey_largeobj_test_case import (
+    DISK_DIR_MARKER,
     DISK_INODE,
     ST_BLOCKS_UNIT,
     MIB,
@@ -1954,7 +1955,12 @@ class TestTieredDiskDirShards(ValkeyLargeObjTestCaseBase):
         client = self.server.get_new_client()
         assert client.config_get('largeobj.disk-dir-shards') == {
             'largeobj.disk-dir-shards': str(self.SHARDS)}
-        assert sorted(os.listdir(self.data_dir)) == [f'{s:04x}' for s in range(self.SHARDS)]
+        # A previous test's files are moved into the vlo-previous-run dir at startup and deleted
+        # in the background; only the marker and the shards remain once that is done.
+        remaining = lambda: client.info('largeobj_disk')['largeobj_disk_previous_run_remaining_bytes']
+        wait_for_equal(remaining, 0)
+        wait_for_equal(lambda: sorted(os.listdir(self.data_dir)),
+                       [DISK_DIR_MARKER] + [f'vlo-{s:04x}' for s in range(self.SHARDS)])
         # Two objects per shard, so consecutive OIDs reach every shard whatever SHARDS is.
         count = 2 * self.SHARDS
         for i in range(count):
@@ -1963,9 +1969,9 @@ class TestTieredDiskDirShards(ValkeyLargeObjTestCaseBase):
         assert len(files) == count
         for path in files:
             shard, name = path.split(os.sep)[-2:]
-            assert int(shard, 16) == int(name[:16], 16) % self.SHARDS
+            assert shard == f'vlo-{int(name[:16], 16) % self.SHARDS:04x}'
         # Consecutive OIDs spread over every shard.
-        assert {path.split(os.sep)[-2] for path in files} == {f'{s:04x}' for s in range(self.SHARDS)}
+        assert {path.split(os.sep)[-2] for path in files} == {f'vlo-{s:04x}' for s in range(self.SHARDS)}
 
     def test_immutable(self):
         client = self.server.get_new_client()

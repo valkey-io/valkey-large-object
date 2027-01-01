@@ -86,7 +86,7 @@ The current version has these limitations:
 * No persistence.
   The module does not save object data to RDB or AOF.
   Objects do not survive a server restart.
-  In `Tiered` mode, the module deletes `largeobj.disk-dir` at startup and shutdown (see [Disk directory](large-object-configuration.md#disk-directory)).
+  In `Tiered` mode, the module deletes the previous run's object files in the background at startup (see [Disk directory](large-object-configuration.md#disk-directory)).
   See [Persistence behavior](#persistence-behavior).
 * No replication.
   Replicas are not supported for large object data.

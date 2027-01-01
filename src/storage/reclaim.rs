@@ -20,17 +20,24 @@
 //! thread), marked `KeyState::Deleted` so neither way spends work on it.
 //!
 //! Lock order: `RECLAIM_LIST` before `DRAMPool.objects` when both are held.
+//!
+//! Also the previous run's disk-dir files, reclaimed at startup (below).
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
+use std::fs;
+use std::io;
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::io::AsRawFd;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use valkey_module::{raw, Context, KeysCursor, ValkeyString};
+use valkey_module::{logging::log_notice, raw, Context, KeysCursor, ValkeyString};
 
 use super::nvme::KeyHint;
-use crate::data_type::{LoValue, ObjectId, LO_TYPE};
+use crate::data_type::{LoValue, ObjectId, DISK_DIR_PREFIX, LO_TYPE};
 
 /// INFO: evicted keys the reaper deleted by name, and by scan.
 pub static EVICTED_KEYS_BY_NAME: AtomicU64 = AtomicU64::new(0);
@@ -360,6 +367,164 @@ fn listed_keys_in_next_bucket(
     (listed.into_inner(), more)
 }
 
+// ─── Previous-run cleanup ────────────────────────────────────────────────────
+//
+// Tiered mode. OIDs restart at 1 every run, so startup moves each shard dir a previous run
+// left into `vlo-previous-run/<n>`, numbered after the dirs an unfinished cleanup left there,
+// and a tokio blocking task deletes the object files in them while serving:
+//
+//     disk-dir/vlo-0000/               this run's shards
+//     disk-dir/vlo-previous-run/0/     one of the last run's shard dirs, 1 the next, ...
+//                                      (in the order the dir read returns them)
+//     disk-dir/vlo-previous-run/1024/  an earlier run's, if its cleanup was cut short
+//
+// The module only uses a disk-dir it created: one with its marker file, or an empty one,
+// which it marks. Anything else in disk-dir is not the module's and is left in place; the
+// `vlo-` prefix (`DISK_DIR_PREFIX`) keeps a dir such as `2026` from looking like a shard.
+//
+// Until the previous run's files are deleted, the space they hold is charged against
+// disk-maxmemory: `statvfs` used at startup (at most disk-maxmemory), lowered by each deleted
+// file's blocks. A reservation that does not fit deletes some of those files inline before
+// evicting (`try_reserve_nvme_disk_usage`).
+
+/// Space the previous runs' files still hold (INFO `disk_previous_run_remaining_bytes`);
+/// 0 once they are all deleted.
+static PREVIOUS_RUN_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Marks a disk-dir as the module's; holds `DISK_DIR_FORMAT_VERSION`.
+const DISK_DIR_MARKER: &str = ".valkey-large-object";
+
+/// The disk-dir layout's version, written in the marker. Startup does not read it yet:
+/// bump it when the layout changes, and check it then.
+const DISK_DIR_FORMAT_VERSION: u32 = 1;
+
+/// The dir in disk-dir that startup moves the previous runs' shard dirs into. The `vlo-`
+/// prefix keeps a dir that is not the module's from being taken for it.
+const PREVIOUS_RUN_DIR: &str = "vlo-previous-run";
+
+type Files = Box<dyn Iterator<Item = PathBuf> + Send>;
+
+/// The `vlo-previous-run/` dir and the walk over its object files, behind a lock so each
+/// file is handed out once.
+static PREVIOUS_RUN_WALK: Mutex<Option<(PathBuf, Files)>> = Mutex::new(None);
+
+pub fn previous_run_remaining_bytes() -> u64 {
+    PREVIOUS_RUN_BYTES.load(Ordering::Relaxed)
+}
+
+/// Tiered mode: create disk-dir and move the shard dirs a previous run left in it into
+/// `vlo-previous-run/`. Returns the bytes charged; 0 when there is nothing to delete. Fails on
+/// a non-empty disk-dir without the marker: that dir is not the module's, so nothing in it is
+/// touched.
+pub fn move_previous_run(mode: crate::OperatingMode, dir: &str) -> io::Result<u64> {
+    // A Dram boot skips this cleanup: files an earlier Tiered run left in disk-dir stay
+    // there until the next Tiered start deletes them.
+    if mode != crate::OperatingMode::Tiered {
+        return Ok(0);
+    }
+    if dir.is_empty() {
+        let msg = "disk-dir is required in Tiered operating mode";
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, msg));
+    }
+    fs::create_dir_all(dir)?;
+    let marker = Path::new(dir).join(DISK_DIR_MARKER);
+    if !marker.exists() {
+        if fs::read_dir(dir)?.next().is_some() {
+            let msg =
+                format!("not empty and has no {DISK_DIR_MARKER} file, so it is not the module's");
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, msg));
+        }
+        fs::write(&marker, format!("{DISK_DIR_FORMAT_VERSION}\n"))?;
+    }
+    let root = Path::new(dir).join(PREVIOUS_RUN_DIR);
+    // Number the moved shard dirs after the ones an unfinished cleanup left in
+    // `vlo-previous-run/`.
+    let numbered = fs::read_dir(&root).into_iter().flatten().flatten();
+    let numbers = numbered.filter_map(|e| e.file_name().to_str()?.parse::<u64>().ok());
+    let mut next = numbers.max().map_or(0, |n| n + 1);
+    for entry in fs::read_dir(dir)?.collect::<io::Result<Vec<_>>>()? {
+        let name = entry.file_name();
+        if is_shard_dir(name.as_encoded_bytes()) && entry.file_type()?.is_dir() {
+            fs::create_dir_all(&root)?;
+            fs::rename(entry.path(), root.join(next.to_string()))?;
+            next += 1;
+        } else if entry.path() != root && entry.path() != marker {
+            log_notice(format!(
+                "largeobj: {:?} in disk-dir is not the module's: left in place",
+                entry.path()
+            ));
+        }
+    }
+    if !root.exists() {
+        return Ok(0);
+    }
+    // Every object file in every moved shard, two levels deep.
+    let object_files = fs::read_dir(&root)?.flatten().flat_map(|shard| {
+        let shard_entries = fs::read_dir(shard.path()).into_iter().flatten().flatten();
+        shard_entries
+            .map(|entry| entry.path())
+            .filter(|path| is_object_file(path))
+    });
+    // This run has written nothing yet, so all space used now is charged to the previous runs.
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: fstatvfs fills the zeroed POD struct from an open fd.
+    if unsafe { libc::fstatvfs(fs::File::open(dir)?.as_raw_fd(), &mut st) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let used = (st.f_blocks - st.f_bfree) * st.f_frsize;
+    let max = crate::nvme_maxmemory();
+    let bytes = if max > 0 { used.min(max) } else { used }.max(1);
+    PREVIOUS_RUN_BYTES.store(bytes, Ordering::Relaxed);
+    *PREVIOUS_RUN_WALK.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some((root, Box::new(object_files)));
+    Ok(bytes)
+}
+
+/// Delete the previous runs' next file; false once none is left. Safe from any thread:
+/// the cleanup task, and any reservation that does not fit.
+pub fn delete_previous_run_file() -> bool {
+    if previous_run_remaining_bytes() == 0 {
+        return false;
+    }
+    let mut walk = PREVIOUS_RUN_WALK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(path) = walk.as_mut().and_then(|(_, files)| files.next()) else {
+        if let Some((root, _)) = walk.take() {
+            // Remove only empty dirs: a file still in a dir is not the module's.
+            for shard in fs::read_dir(&root).into_iter().flatten().flatten() {
+                let _ = fs::remove_dir(shard.path());
+            }
+            let left = fs::remove_dir(&root).map_or(", left what is not the module's", |_| "");
+            log_notice(format!("largeobj: previous run cleanup done{left}"));
+        }
+        PREVIOUS_RUN_BYTES.store(0, Ordering::Relaxed);
+        return false;
+    };
+    let freed = fs::symlink_metadata(&path).map_or(0, |m| m.blocks() * 512);
+    if fs::remove_file(&path).is_ok() {
+        // Never below 1 here: 0 means the cleanup is done.
+        let _ = PREVIOUS_RUN_BYTES.try_update(Ordering::Relaxed, Ordering::Relaxed, |b| {
+            (b > 1).then(|| b.saturating_sub(freed).max(1))
+        });
+    }
+    true
+}
+
+fn is_hex(name: &[u8]) -> bool {
+    name.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// A shard dir's name: `vlo-{shard:04x}` (`ObjectId::file_path`).
+fn is_shard_dir(name: &[u8]) -> bool {
+    let hex = name.strip_prefix(DISK_DIR_PREFIX.as_bytes());
+    hex.is_some_and(|hex| hex.len() == 4 && is_hex(hex))
+}
+
+/// An object file's name: `{oid:016x}.dat` (`ObjectId::file_path`).
+fn is_object_file(path: &Path) -> bool {
+    let name = path.file_name().map_or(&[][..], |n| n.as_encoded_bytes());
+    name.len() == 20 && name.ends_with(b".dat") && is_hex(&name[..16])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -370,6 +535,18 @@ mod tests {
 
     fn popped(list: &ReclaimList) -> Option<ObjectId> {
         list.pop_by_name(later()).map(|(oid, _)| oid)
+    }
+
+    #[test]
+    fn test_only_vlo_prefixed_hex_dirs_are_shards() {
+        assert!(is_shard_dir(b"vlo-0000"));
+        assert!(is_shard_dir(b"vlo-03ff"));
+        // A year is four hex digits too.
+        assert!(!is_shard_dir(b"2026"));
+        assert!(!is_shard_dir(b"vlo-previous-run"));
+        assert!(!is_shard_dir(b"previous-run"));
+        assert!(!is_shard_dir(b"vlo-00000"));
+        assert!(!is_shard_dir(b"vlo-00FF"));
     }
 
     #[test]
